@@ -36,6 +36,17 @@ impl Gate {
     /// Read the machine's state. Every uncertain answer is an error: `serve`
     /// must not fall through to an exec when it cannot prove the host is up.
     pub fn check(&self, host: &HostConfig) -> GateOutcome {
+        self.check_with(host, false)
+    }
+
+    /// Like `check`, but for `serve`: require exactly HTTP 200 and a response
+    /// `id` that names the configured machine, matching the Go API client.
+    /// SSH callers keep the legacy state-only check above.
+    pub fn check_strict(&self, host: &HostConfig) -> GateOutcome {
+        self.check_with(host, true)
+    }
+
+    fn check_with(&self, host: &HostConfig, require_identity: bool) -> GateOutcome {
         let Some(machine_id) = &host.instabox_machine_id else {
             return GateOutcome::Open;
         };
@@ -48,12 +59,16 @@ impl Gate {
         let response = agent.get(&url).header("X-API-Key", &key).call();
         match response {
             Ok(mut response) => {
-                let status = response.status();
-                if !(200..=299).contains(&status.as_u16()) {
+                let status = response.status().as_u16();
+                let accepted = if require_identity {
+                    status == 200
+                } else {
+                    (200..=299).contains(&status)
+                };
+                if !accepted {
                     return GateOutcome::Error(format!(
-                        "host {}: instabox API returned HTTP {}",
-                        host.name,
-                        status.as_u16()
+                        "host {}: instabox API returned HTTP {status}",
+                        host.name
                     ));
                 }
                 let body = match response.body_mut().read_to_string() {
@@ -74,6 +89,23 @@ impl Gate {
                         ))
                     }
                 };
+                if require_identity {
+                    match value.get("id").and_then(|id| id.as_str()) {
+                        Some(id) if id == machine_id => {}
+                        Some(_) => {
+                            return GateOutcome::Error(format!(
+                                "host {}: instabox response machine id mismatch",
+                                host.name
+                            ))
+                        }
+                        None => {
+                            return GateOutcome::Error(format!(
+                                "host {}: instabox response has no machine id",
+                                host.name
+                            ))
+                        }
+                    }
+                }
                 let state = value
                     .get("state")
                     .and_then(|state| state.as_str())

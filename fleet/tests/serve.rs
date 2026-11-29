@@ -64,7 +64,7 @@ fn snapshot_path(env: &TestEnv, host: &str) -> std::path::PathBuf {
 
 #[test]
 fn serve_requires_a_gate_and_a_configured_key_for_every_host() {
-    let api = MockApi::start(r#"{"state":"running"}"#);
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
     let env = TestEnv::new(vec![FakeHost::new("s1")]);
     let output = env.run_yes(&["serve", "--interval-seconds", "1"], &[]);
     assert_eq!(code(&output), 1, "{}", stderr(&output));
@@ -103,12 +103,12 @@ fn serve_requires_a_gate_and_a_configured_key_for_every_host() {
 
 #[test]
 fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
-    let api = MockApi::start(r#"{"state":"running"}"#);
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
     api.set_route(
         "GET",
         "/v1/machines/m_s1",
         "200 OK",
-        r#"{"state":"running"}"#,
+        r#"{"id":"m_s1","state":"running"}"#,
     );
     api.set_route(
         "POST",
@@ -178,8 +178,8 @@ fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
 #[test]
 fn asleep_or_uncertain_gate_never_sends_an_exec_post() {
     for (tag, gate_body) in [
-        ("asleep", r#"{"state":"sleeping"}"#),
-        ("gate-error", r#"{"state":"running"}"#),
+        ("asleep", r#"{"id":"m_s1","state":"sleeping"}"#),
+        ("gate-error", r#"{"id":"m_s1","state":"running"}"#),
     ] {
         let api = MockApi::start(gate_body);
         if tag == "gate-error" {
@@ -235,13 +235,77 @@ fn asleep_or_uncertain_gate_never_sends_an_exec_post() {
 }
 
 #[test]
+fn serve_gate_requires_http_200_and_the_configured_machine_id() {
+    for (tag, status_line, body, expected_error) in [
+        (
+            "mismatch",
+            "200 OK",
+            r#"{"id":"m_other","state":"running"}"#,
+            "machine id mismatch",
+        ),
+        (
+            "missing-id",
+            "200 OK",
+            r#"{"state":"running"}"#,
+            "no machine id",
+        ),
+        (
+            "not-200",
+            "202 Accepted",
+            r#"{"id":"m_s1","state":"running"}"#,
+            "HTTP 202",
+        ),
+    ] {
+        let api = MockApi::start(body);
+        api.set_route("GET", "/v1/machines/m_s1", status_line, body);
+        api.set_route(
+            "POST",
+            "/v1/machines/m_s1/exec",
+            "200 OK",
+            &exec_ok(STATUS_JSON),
+        );
+        let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+        let child = spawn_serve(&env, &api, &["serve", "--interval-seconds", "1"], "S1_KEY");
+        assert!(
+            wait_for(Duration::from_secs(15), || snapshot_path(&env, "s1")
+                .exists()),
+            "{tag}: no snapshot; requests: {:?}",
+            api.requests()
+        );
+        let output = stop(child);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snapshot_path(&env, "s1")).unwrap())
+                .unwrap();
+        let posts: Vec<_> = api
+            .recorded()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .collect();
+        assert!(
+            posts.is_empty(),
+            "{tag}: serve POSTed without proving the machine identity: {:?}",
+            posts
+        );
+        assert_eq!(snapshot["last_attempt"]["reachability"], "error", "{tag}");
+        let error = snapshot["last_attempt"]["error"].as_str().unwrap();
+        let logs = stderr(&output);
+        assert!(
+            !error.contains("m_other") && !logs.contains("m_other"),
+            "{tag}: untrusted machine ID leaked: snapshot error: {error}; stderr: {logs}"
+        );
+        assert!(error.contains(expected_error), "{tag}: {error}");
+        assert!(logs.contains(error), "{tag}: {logs}");
+    }
+}
+
+#[test]
 fn a_failed_round_preserves_last_ok_and_only_updates_last_attempt() {
-    let api = MockApi::start(r#"{"state":"running"}"#);
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
     api.set_route(
         "GET",
         "/v1/machines/m_s1",
         "200 OK",
-        r#"{"state":"running"}"#,
+        r#"{"id":"m_s1","state":"running"}"#,
     );
     api.set_route(
         "POST",
@@ -370,7 +434,7 @@ fn argument_errors_for_serve_and_create_only_exit_2_before_any_ssh() {
 
 #[test]
 fn a_second_serve_refuses_the_existing_lock() {
-    let api = MockApi::start(r#"{"state":"running"}"#);
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
     api.set_route(
         "POST",
         "/v1/machines/m_s1/exec",
@@ -402,13 +466,13 @@ fn a_second_serve_refuses_the_existing_lock() {
 
 #[test]
 fn each_round_collects_every_configured_host() {
-    let api = MockApi::start(r#"{"state":"running"}"#);
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
     for (machine, key) in [("m_s1", "S1_KEY"), ("m_s2", "S2_KEY")] {
         api.set_route(
             "GET",
             &format!("/v1/machines/{machine}"),
             "200 OK",
-            r#"{"state":"running"}"#,
+            &format!(r#"{{"id":"{machine}","state":"running"}}"#),
         );
         api.set_route(
             "POST",

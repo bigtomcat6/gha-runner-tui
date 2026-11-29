@@ -128,6 +128,14 @@ impl TestEnv {
         self
     }
 
+    /// Write diagnostics that OpenSSH itself logs through `-E`. These are
+    /// separate from the remote command's stderr, which ssh forwards.
+    pub fn write_client_log(&self, host: &str, key: &str, client_log: &str) -> &Self {
+        let dir = self.response_dir();
+        fs::write(dir.join(format!("{host}.{key}.client_log")), client_log).unwrap();
+        self
+    }
+
     pub fn write_timeout_sleep(&self, host: &str, key: &str, seconds: f64) -> &Self {
         let dir = self.response_dir();
         fs::write(
@@ -232,7 +240,11 @@ for arg in "$@"; do
 done
 cmd=""
 dry=0
+log_file=""
+expect_log=0
 for arg in "$@"; do
+  if [ "$expect_log" = "1" ]; then log_file="$arg"; expect_log=0; fi
+  if [ "$arg" = "-E" ]; then expect_log=1; fi
   case "$arg" in
     "'--dry-run'") dry=1 ;;
     "'status'") cmd=status ;;
@@ -262,6 +274,9 @@ mkdir -p "$dir/actual"
   for arg in "$@"; do printf 'ARG %s\n' "$arg"; done
 } >> "$dir/$target.argv.log"
 base="$dir/$key"
+if [ -n "$log_file" ] && [ -f "$base.client_log" ]; then
+  cat "$base.client_log" >> "$log_file"
+fi
 if [ -f "$base.late_read" ]; then
   exec 3<&0
   (

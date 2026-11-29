@@ -27,8 +27,8 @@ EnvironmentFile=/etc/gha-fleet/instabox.env
 ExecStart=/opt/gha-fleet/@SHA@/gha-fleet --dir /etc/gha-fleet serve
 Restart=on-failure
 RestartSec=10s
-# T4 v1 only collects snapshots; this cap bounds one round of concurrent status
-# replies. The completion criterion records the measured resident set.
+# T4 v1 only collects snapshots; this cap bounds one sequential status round.
+# The completion criterion records the measured resident set.
 MemoryMax=32M
 # Creates /var/lib/gha-fleet owned by the service user and makes it the
 # writable state path under ProtectSystem=strict. fleet.toml's state_dir must

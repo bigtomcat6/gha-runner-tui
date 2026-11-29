@@ -10,7 +10,7 @@
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -24,6 +24,10 @@ use crate::time::{format_rfc3339, now_seconds};
 
 /// One minute of slack so a round that overruns slightly is not "stale".
 const STALE_GRACE_PERIODS: i64 = 3;
+
+/// Cap the remembered write errors so a stream of distinct messages cannot
+/// grow this process's memory without bound.
+const MAX_REMEMBERED_WRITE_ERRORS: usize = 16;
 
 /// Everything serve needs for one round, kept injectable so the round logic is
 /// testable without a real API, clock or filesystem.
@@ -45,7 +49,7 @@ struct ProdDeps<'a> {
 
 impl RoundDeps for ProdDeps<'_> {
     fn gate(&self, host: &HostConfig) -> GateOutcome {
-        self.gate.check(host)
+        self.gate.check_strict(host)
     }
 
     fn exec(
@@ -87,7 +91,8 @@ pub struct RoundOutcome {
     pub status: Option<Value>,
     /// False when the round failed and the previous `last_ok` was kept.
     pub fresh: bool,
-    /// A snapshot write failure. `run` logs it once per distinct message.
+    /// A snapshot read or write failure. `run` logs it once per distinct
+    /// message.
     pub write_error: Option<String>,
 }
 
@@ -118,8 +123,7 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
     deps: &D,
     on_outcome: &mut F,
 ) -> RoundOutcome {
-    let now = deps.now();
-    let attempt_at = format_rfc3339(now);
+    let attempt_at = format_rfc3339(deps.now());
     let outcome = match deps.gate(host) {
         GateOutcome::Asleep(message) => RoundOutcome {
             host: host.name.clone(),
@@ -146,12 +150,24 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
             Ok(reply) => classify_reply(host, &reply),
         },
     };
-    let snapshot = build_snapshot(config, host, &outcome, &attempt_at);
+    // The successful reply may arrive long after the gate call and the exec
+    // round trip. `last_attempt.at` stays the attempt start; `last_ok` is
+    // stamped only after the reply, so a slow node cannot look fresher than it
+    // is.
+    let observed_at = if outcome.fresh {
+        format_rfc3339(deps.now())
+    } else {
+        attempt_at.clone()
+    };
+    let snapshot = build_snapshot(config, host, &outcome, &attempt_at, &observed_at);
     on_outcome(&outcome);
     let mut outcome = outcome;
-    outcome.write_error = state::write_snapshot(&config.state_dir, &host.name, &snapshot)
-        .err()
-        .map(|message| format!("write snapshot for {}: {message}", host.name));
+    outcome.write_error = match snapshot {
+        Ok(snapshot) => state::write_snapshot(&config.state_dir, &host.name, &snapshot)
+            .err()
+            .map(|message| format!("write snapshot for {}: {message}", host.name)),
+        Err(message) => Some(message),
+    };
     outcome
 }
 
@@ -232,30 +248,45 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
 }
 
 /// Merge one outcome into the previous snapshot. `last_ok` survives every
-/// failure; only a fresh success replaces it.
+/// failure; only a fresh success replaces it. If the previous file exists but
+/// cannot be read, a failed round must not overwrite it with a null `last_ok`:
+/// the read error is returned so the caller can log it and leave the file
+/// alone. A fresh success may replace the unreadable file.
 pub fn build_snapshot(
     config: &FleetConfig,
     host: &HostConfig,
     outcome: &RoundOutcome,
     attempt_at: &str,
-) -> Snapshot {
-    let previous = state::load_snapshot(&config.state_dir, &host.name).unwrap_or(None);
+    observed_at: &str,
+) -> Result<Snapshot, String> {
+    let previous = match state::load_snapshot(&config.state_dir, &host.name) {
+        Ok(previous) => previous,
+        // A successful poll is authoritative and may replace a snapshot
+        // that can no longer be parsed or read.
+        Err(_) if outcome.fresh => None,
+        Err(message) => {
+            return Err(format!(
+                "read snapshot for {}: {message}; kept it and did not write this failed attempt",
+                host.name
+            ))
+        }
+    };
     let last_ok = if outcome.fresh {
         Some(SnapshotOk {
-            observed_at: attempt_at.to_string(),
+            observed_at: observed_at.to_string(),
             status: outcome.status.clone(),
         })
     } else {
         previous.and_then(|snapshot| snapshot.last_ok)
     };
-    Snapshot {
+    Ok(Snapshot {
         last_ok,
         last_attempt: Some(SnapshotAttempt {
             at: attempt_at.to_string(),
             reachability: outcome.reachability.label().to_string(),
             error: outcome.reachability.message().map(str::to_string),
         }),
-    }
+    })
 }
 
 /// Log only state transitions and the first occurrence of an error, so a
@@ -366,17 +397,31 @@ pub fn run(config: &FleetConfig, interval_seconds: u64) -> i32 {
     let deps = ProdDeps { gate: &gate };
     let mut log = TransitionLog::new();
     let mut seen_write_errors: Vec<String> = Vec::new();
+    let interval = Duration::from_secs(interval_seconds);
+    let mut next_start = Instant::now();
     loop {
         let outcomes = run_round_with(config, &deps, |outcome| log.observe(outcome));
         for outcome in &outcomes {
             if let Some(message) = &outcome.write_error {
-                if !seen_write_errors.contains(message) {
+                if !seen_write_errors.iter().any(|seen| seen == message) {
+                    if seen_write_errors.len() >= MAX_REMEMBERED_WRITE_ERRORS {
+                        seen_write_errors.remove(0);
+                    }
                     seen_write_errors.push(message.clone());
                     eprintln!("gha-fleet serve: {message}");
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(interval_seconds));
+        // Schedule start-to-start. If a round overruns its period, start the
+        // next one immediately but re-anchor the grid, so a slow round cannot
+        // produce a burst of catch-up rounds.
+        next_start += interval;
+        let now = Instant::now();
+        if next_start > now {
+            std::thread::sleep(next_start - now);
+        } else {
+            next_start = now;
+        }
     }
 }
 
@@ -438,10 +483,12 @@ instabox_api_key_env = "S1_KEY"
         config::parse(&text, Path::new("fleet.toml")).unwrap()
     }
 
+    const NOW: i64 = 1_800_000_000;
+
     struct FakeDeps {
         gate: Vec<GateOutcome>,
         replies: Vec<Result<api::ExecReply, String>>,
-        now: i64,
+        times: std::cell::RefCell<Vec<i64>>,
         gate_calls: std::cell::RefCell<usize>,
         exec_calls: std::cell::RefCell<usize>,
         commands: std::cell::RefCell<Vec<String>>,
@@ -449,10 +496,18 @@ instabox_api_key_env = "S1_KEY"
 
     impl FakeDeps {
         fn new(gate: Vec<GateOutcome>, replies: Vec<Result<api::ExecReply, String>>) -> Self {
+            Self::with_times(gate, replies, vec![NOW])
+        }
+
+        fn with_times(
+            gate: Vec<GateOutcome>,
+            replies: Vec<Result<api::ExecReply, String>>,
+            times: Vec<i64>,
+        ) -> Self {
             FakeDeps {
                 gate,
                 replies,
-                now: 1_800_000_000,
+                times: std::cell::RefCell::new(times),
                 gate_calls: std::cell::RefCell::new(0),
                 exec_calls: std::cell::RefCell::new(0),
                 commands: std::cell::RefCell::new(Vec::new()),
@@ -486,7 +541,12 @@ instabox_api_key_env = "S1_KEY"
         }
 
         fn now(&self) -> i64 {
-            self.now
+            let mut times = self.times.borrow_mut();
+            if times.len() > 1 {
+                times.remove(0)
+            } else {
+                times.first().copied().unwrap_or(0)
+            }
         }
     }
 
@@ -537,11 +597,67 @@ instabox_api_key_env = "S1_KEY"
             .unwrap()
             .unwrap();
         let ok = snapshot.last_ok.unwrap();
-        assert_eq!(ok.observed_at, format_rfc3339(deps.now));
+        assert_eq!(ok.observed_at, format_rfc3339(NOW));
         assert_eq!(ok.status.unwrap()["profiles"][0], Value::Null);
         let attempt = snapshot.last_attempt.unwrap();
         assert_eq!(attempt.reachability, "ok");
         assert_eq!(attempt.error, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn observed_at_is_the_reply_time_after_a_slow_gate_and_exec() {
+        let dir = temp_dir("reply-time");
+        let config = config(&dir);
+        // The attempt starts at NOW; the gate and exec take seven seconds.
+        let deps = FakeDeps::with_times(
+            vec![GateOutcome::Open],
+            vec![ok_reply()],
+            vec![NOW, NOW + 7],
+        );
+        let outcomes = run_round(&config, &deps);
+        assert!(outcomes[0].fresh);
+        let snapshot = state::load_snapshot(&config.state_dir, "s1")
+            .unwrap()
+            .unwrap();
+        let ok = snapshot.last_ok.unwrap();
+        assert_eq!(ok.observed_at, format_rfc3339(NOW + 7));
+        // The attempt itself still names its start, which is what someone
+        // reading last_attempt expects.
+        assert_eq!(snapshot.last_attempt.unwrap().at, format_rfc3339(NOW));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_round_does_not_replace_an_unreadable_snapshot_with_null_last_ok() {
+        let dir = temp_dir("unreadable");
+        let config = config(&dir);
+        let snapshots = config.state_dir.join("snapshots");
+        fs::create_dir_all(&snapshots).unwrap();
+        let path = snapshots.join("s1.json");
+        fs::write(&path, "not a snapshot").unwrap();
+
+        let deps = FakeDeps::new(
+            vec![GateOutcome::Open],
+            vec![Err("instabox exec request failed".into())],
+        );
+        let outcomes = run_round(&config, &deps);
+        assert!(!outcomes[0].fresh);
+        // The failed round must not clobber the unreadable file with a
+        // snapshot whose last_ok became null because the previous was unread.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not a snapshot");
+        let error = outcomes[0].write_error.as_deref().unwrap();
+        assert!(error.contains("read snapshot for s1"), "{error}");
+        assert!(error.contains("did not write"), "{error}");
+
+        // A later success is authoritative and replaces the unreadable file.
+        let success = FakeDeps::new(vec![GateOutcome::Open], vec![ok_reply()]);
+        let outcomes = run_round(&config, &success);
+        assert!(outcomes[0].fresh);
+        let snapshot = state::load_snapshot(&config.state_dir, "s1")
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.last_ok.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

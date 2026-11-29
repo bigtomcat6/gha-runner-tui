@@ -379,7 +379,7 @@ fn timeout_invalid_json_and_ambiguous_disconnect_are_unknown_exit_3() {
 #[test]
 fn refused_connection_255_stays_unknown() {
     let env = TestEnv::new(vec![FakeHost::new("s1")]);
-    env.write_stderr(
+    env.write_client_log(
         "s1",
         "status",
         "ssh: connect to host s1 port 22: Connection refused\n",
@@ -391,6 +391,10 @@ fn refused_connection_255_stays_unknown() {
     assert_eq!(host_reachability(&json, "s1"), "unknown");
     let error = host_error(&json, "s1").unwrap();
     assert!(error.contains("255"), "{error}");
+    assert!(
+        error.contains("Connection refused"),
+        "ssh client diagnostics must be preserved: {error}"
+    );
 }
 
 #[test]
@@ -717,7 +721,7 @@ fn plan_conflict_is_rejected_exit_1() {
 #[test]
 fn gateway_channel_refusal_is_unreachable_exit_1() {
     let env = TestEnv::new(vec![FakeHost::new("s1")]);
-    env.write_stderr(
+    env.write_client_log(
         "s1",
         "status",
         "channel 0: open failed: administratively prohibited: machine is cooling it \
@@ -731,11 +735,53 @@ fn gateway_channel_refusal_is_unreachable_exit_1() {
     let error = host_error(&json, "s1").unwrap();
     assert!(error.contains("gateway"), "{error}");
     assert!(error.contains("did not run"), "{error}");
+    let log = env.argv_log("s1");
+    assert!(
+        log.contains("ARG -E"),
+        "ssh diagnostics must use a separate client log:\n{log}"
+    );
     assert_eq!(
-        env.argv_log("s1").matches("CALL s1.status").count(),
+        log.matches("CALL s1.status").count(),
         1,
         "the gateway refusal must not be retried"
     );
+}
+
+#[test]
+fn remote_stderr_cannot_imitate_a_gateway_channel_refusal() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_stderr(
+        "s1",
+        "status",
+        "channel 0: open failed: administratively prohibited: machine is cooling it down\n",
+    )
+    .write_exit("s1", "status", 255);
+    let output = env.run_yes(&["status", "--host", "s1", "--json"], &[]);
+    assert_eq!(code(&output), 3, "stderr: {}", stderr(&output));
+    let json = parse_hosts_json(&stdout(&output));
+    assert_eq!(host_reachability(&json, "s1"), "unknown");
+    let error = host_error(&json, "s1").unwrap();
+    assert!(error.contains("255"), "{error}");
+    assert!(!error.contains("did not run"), "{error}");
+}
+
+#[test]
+fn remote_stdout_precludes_a_gateway_not_run_classification() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_client_log(
+        "s1",
+        "status",
+        "channel 0: open failed: administratively prohibited: cooling it down\n",
+    )
+    .write_response("s1", "status", STATUS_JSON)
+    .write_exit("s1", "status", 255);
+    let output = env.run_yes(&["status", "--host", "s1", "--json"], &[]);
+    assert_eq!(code(&output), 3, "stderr: {}", stderr(&output));
+    let json = parse_hosts_json(&stdout(&output));
+    assert_eq!(host_reachability(&json, "s1"), "unknown");
+    let error = host_error(&json, "s1").unwrap();
+    assert!(error.contains("255"), "{error}");
+    assert!(!error.contains("did not run"), "{error}");
 }
 
 #[test]
@@ -1025,6 +1071,63 @@ fn valid_execute_json_with_255_is_unknown_and_not_applied() {
         env.argv_log("s1").matches("CALL s1.apply.execute").count(),
         1,
         "unknown must not be retried"
+    );
+}
+
+#[test]
+fn execute_with_remote_stderr_imitation_is_unknown_not_unreachable() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_profile(
+        "s1",
+        "a-create",
+        "name: a-create\nservice:\n  name: a-create\nmanaged_by: fleet\n",
+    )
+    .write_response_file("s1", "apply.preview", &common::fixture("plan-mixed.json"))
+    .write_stderr(
+        "s1",
+        "apply.execute",
+        "channel 0: open failed: administratively prohibited: machine is cooling it down\n",
+    )
+    .write_exit("s1", "apply.execute", 255);
+    let output = env.run_yes(&["apply", "--yes", "--host", "s1"], &[]);
+    assert_eq!(code(&output), 3, "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("s1: unknown"), "{text}");
+    assert!(text.contains("may have partially executed"), "{text}");
+    assert!(!text.contains("s1: unreachable"), "{text}");
+    assert!(!text.contains("did not run"), "{text}");
+    assert_eq!(
+        env.argv_log("s1").matches("CALL s1.apply.execute").count(),
+        1,
+        "an ambiguous write must not be retried"
+    );
+}
+
+#[test]
+fn execute_gateway_refusal_from_the_client_log_is_unreachable() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_profile(
+        "s1",
+        "a-create",
+        "name: a-create\nservice:\n  name: a-create\nmanaged_by: fleet\n",
+    )
+    .write_response_file("s1", "apply.preview", &common::fixture("plan-mixed.json"))
+    .write_client_log(
+        "s1",
+        "apply.execute",
+        "channel 0: open failed: administratively prohibited: machine is cooling it down\n",
+    )
+    .write_exit("s1", "apply.execute", 255);
+    let output = env.run_yes(&["apply", "--yes", "--host", "s1"], &[]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("s1: unreachable"), "{text}");
+    assert!(text.contains("did not run"), "{text}");
+    assert!(!text.contains("may have partially executed"), "{text}");
+    assert_eq!(
+        env.argv_log("s1").matches("CALL s1.apply.execute").count(),
+        1,
+        "the gateway refusal must not be retried"
     );
 }
 

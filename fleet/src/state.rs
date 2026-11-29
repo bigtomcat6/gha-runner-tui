@@ -355,14 +355,24 @@ fn write_json_atomic(
         {
             Ok(file) => break (temp_path, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("create {}: {e}", temp_path.display())),
+            // Name the stable destination, not the unique staging path: a
+            // persistent failure must deduplicate in serve's logs.
+            Err(e) => {
+                return Err(format!(
+                    "create staging file for {}: {e}",
+                    dir.join(file_name).display()
+                ))
+            }
         }
     };
     let result = file.write_all(&bytes).and_then(|_| file.sync_all());
     drop(file);
     if let Err(e) = result {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("write {}: {e}", temp_path.display()));
+        return Err(format!(
+            "write staging file for {}: {e}",
+            dir.join(file_name).display()
+        ));
     }
     if let Err(e) = fs::rename(&temp_path, dir.join(file_name)) {
         let _ = fs::remove_file(&temp_path);

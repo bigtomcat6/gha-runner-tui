@@ -60,7 +60,8 @@ host. Runtime and adopt `--match` values are limited to
   --no-github`. The JSON form passes the node's status object through as
   `"status"`. `--cached` reads `<state_dir>/snapshots/<host>.json` written by
   `serve` (T4); no snapshot is reported as such, with a stale marker after
-  three 300-second periods.
+  three actual serve periods (the default 300-second interval makes that 900
+  seconds).
 - `plan [--prune]` — dry-run `apply` per host; prints actions and the opaque
   node `plan_id`. Hosts without expected-state files are skipped. An empty or
   missing directory plus `--prune` refuses the whole run because an empty
@@ -128,8 +129,12 @@ https://api.instabox.sh/v1/machines/{id}` with `X-API-Key` is called before
 each SSH (15 second timeout). A state other than `running` yields
 `asleep(<state>)` and no SSH. A missing/empty key environment variable is a
 host error and no SSH. Hosts without a machine id are not checked; one note is
-printed on stderr. In debug/test builds the API base can be overridden with
-`GHA_FLEET_INSTABOX_API_BASE` (HTTP is accepted for local mock servers);
+printed on stderr. `serve` uses a stricter form for api-exec: the GET must
+return exactly HTTP 200 and a response `id` equal to `instabox_machine_id`, so
+a mismatched or unidentified machine is an error and no exec POST is sent.
+The SSH commands keep the legacy state-only check above. In debug/test builds
+the API base can be overridden with `GHA_FLEET_INSTABOX_API_BASE` (HTTP is
+accepted for local mock servers);
 release builds always use `https://api.instabox.sh`.
 
 ## Partner contract fixtures
