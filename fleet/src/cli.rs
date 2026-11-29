@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use crate::commands::{self, Context, RuntimeOp};
 use crate::config::{self, FleetConfig, HostConfig};
 use crate::gate::Gate;
+use crate::serve;
 use crate::state::ExpectedState;
 
 pub const DEFAULT_DIR: &str = "/etc/gha-fleet";
@@ -25,6 +26,7 @@ Commands:
   import [--host H]... [--force]
   mode --match GLOB <0|1|2> [--delay-seconds N] [--host H]...
   start|stop|restart --match GLOB [--host H]...
+  serve [--interval-seconds N]
 
 Global options:
   --dir PATH       expected-state directory (default $GHA_FLEET_DIR or /etc/gha-fleet)
@@ -67,6 +69,9 @@ enum Command {
         mode: Option<u8>,
         delay_seconds: Option<u64>,
     },
+    Serve {
+        interval_seconds: u64,
+    },
 }
 
 pub fn run() -> i32 {
@@ -92,6 +97,9 @@ pub fn run() -> i32 {
         }
     };
     let command = parsed.command;
+    if let Command::Serve { interval_seconds } = &command {
+        return serve::run(&config, *interval_seconds);
+    }
     let selected = match select_hosts(&config, &parsed.hosts) {
         Ok(hosts) => hosts,
         Err(message) => {
@@ -128,6 +136,9 @@ pub fn run() -> i32 {
     }
     match command {
         Command::Help => 0,
+        // `serve` returns from `run` before any other command setup; this
+        // arm cannot be reached with the borrow of `config` still available.
+        Command::Serve { .. } => 1,
         Command::Status { json, cached } => {
             if cached {
                 commands::status_cached(&ctx, &selected, json)
@@ -166,6 +177,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut glob: Option<String> = None;
     let mut owner: Option<String> = None;
     let mut delay_seconds: Option<u64> = None;
+    let mut interval_seconds: Option<u64> = None;
 
     let mut index = 0;
     while index < args.len() {
@@ -246,6 +258,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             delay_seconds = Some(parsed);
             continue;
         }
+        if arg == "--interval-seconds" {
+            let value = next_value(args, &mut index, "--interval-seconds")?;
+            let parsed = value.parse::<u64>().map_err(|_| {
+                format!("--interval-seconds must be a positive integer, got {value:?}")
+            })?;
+            if interval_seconds.replace(parsed).is_some() {
+                return Err("--interval-seconds was given more than once".into());
+            }
+            continue;
+        }
         if arg.starts_with('-') && arg != "-" {
             return Err(format!("unknown option {arg:?}"));
         }
@@ -257,16 +279,22 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
 
     let command_name = command.ok_or_else(|| "command is required".to_string())?;
+    // `--create-only` only changes `apply`; every other command rejects it
+    // instead of silently ignoring a flag that would do nothing there. One
+    // check here avoids a `|| create_only` in every command guard.
+    if create_only && command_name != "apply" {
+        return Err(format!("{command_name} does not accept --create-only"));
+    }
     let dir = dir.unwrap_or_else(default_dir);
     let command = match command_name.as_str() {
         "status" => {
             if prune
-                || create_only
                 || yes
                 || force
                 || glob.is_some()
                 || owner.is_some()
                 || delay_seconds.is_some()
+                || interval_seconds.is_some()
             {
                 return Err("status does not accept plan/apply/adopt options".into());
             }
@@ -278,12 +306,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         "plan" => {
             if json
                 || cached
-                || create_only
                 || yes
                 || force
                 || glob.is_some()
                 || owner.is_some()
                 || delay_seconds.is_some()
+                || interval_seconds.is_some()
             {
                 return Err("plan accepts only --host and --prune".into());
             }
@@ -302,6 +330,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 || glob.is_some()
                 || owner.is_some()
                 || delay_seconds.is_some()
+                || interval_seconds.is_some()
             {
                 return Err("apply accepts only --host, --prune, --create-only and --yes".into());
             }
@@ -315,7 +344,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
         }
         "adopt" => {
-            if json || cached || prune || create_only || force || delay_seconds.is_some() {
+            if json
+                || cached
+                || prune
+                || force
+                || delay_seconds.is_some()
+                || interval_seconds.is_some()
+            {
                 return Err("adopt accepts only --host, --match, --owner and --yes".into());
             }
             if !positionals.is_empty() {
@@ -333,11 +368,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             if json
                 || cached
                 || prune
-                || create_only
                 || yes
                 || glob.is_some()
                 || owner.is_some()
                 || delay_seconds.is_some()
+                || interval_seconds.is_some()
             {
                 return Err("import accepts only --host and --force".into());
             }
@@ -347,7 +382,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Command::Import { force }
         }
         "mode" => {
-            if json || cached || prune || create_only || yes || force || owner.is_some() {
+            if json
+                || cached
+                || prune
+                || yes
+                || force
+                || owner.is_some()
+                || interval_seconds.is_some()
+            {
                 return Err("mode accepts only --host, --match and --delay-seconds".into());
             }
             let glob = glob.ok_or_else(|| "mode requires --match GLOB".to_string())?;
@@ -375,11 +417,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             if json
                 || cached
                 || prune
-                || create_only
                 || yes
                 || force
                 || owner.is_some()
                 || delay_seconds.is_some()
+                || interval_seconds.is_some()
             {
                 return Err(format!("{command_name} accepts only --host and --match"));
             }
@@ -401,6 +443,30 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 mode: None,
                 delay_seconds: None,
             }
+        }
+        "serve" => {
+            if json
+                || cached
+                || prune
+                || yes
+                || force
+                || glob.is_some()
+                || owner.is_some()
+                || delay_seconds.is_some()
+                || !hosts.is_empty()
+            {
+                return Err("serve accepts only --interval-seconds".into());
+            }
+            if !positionals.is_empty() {
+                return Err("serve does not accept positional arguments".into());
+            }
+            let interval_seconds = interval_seconds.unwrap_or(300);
+            if !(1..=86_400).contains(&interval_seconds) {
+                return Err(format!(
+                    "--interval-seconds must be between 1 and 86400, got {interval_seconds}"
+                ));
+            }
+            Command::Serve { interval_seconds }
         }
         other => return Err(format!("unknown command {other:?}")),
     };

@@ -276,9 +276,28 @@ pub fn stderr_tail(stderr: &str) -> Option<String> {
         .map(|line| line.chars().take(300).collect())
 }
 
+/// The instabox gateway refuses to open an SSH channel for a machine that is
+/// sleeping or cooling down:
+///
+/// ```text
+/// channel 0: open failed: administratively prohibited: ... cooling it down ...
+/// ```
+///
+/// That refusal happens before the remote command is dispatched, so unlike a
+/// generic ssh exit 255 it proves the command never ran. It is the one 255
+/// case the centre may report as `unreachable` instead of `unknown`. Both
+/// phrases are required, on the same line, so a remote command's own text
+/// cannot be mistaken for a gateway rejection.
+pub fn is_gateway_channel_rejection(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim();
+        line.contains("open failed") && line.contains("administratively prohibited")
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::{is_gateway_channel_rejection, shell_quote};
 
     #[test]
     fn quotes_plain_and_embedded_single_quotes() {
@@ -286,5 +305,27 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote("$(x)"), "'$(x)'");
+    }
+
+    #[test]
+    fn gateway_channel_refusal_is_detected() {
+        // Both phrases must appear on the same line; separate lines are not a
+        // single gateway refusal and a remote command could print either.
+        assert!(is_gateway_channel_rejection(
+            "channel 0: open failed: administratively prohibited: cooling it down"
+        ));
+        assert!(!is_gateway_channel_rejection(
+            "open failed\nadministratively prohibited"
+        ));
+        assert!(!is_gateway_channel_rejection(
+            "node: open failed for profile a"
+        ));
+        assert!(!is_gateway_channel_rejection(
+            "node: administratively prohibited"
+        ));
+        assert!(!is_gateway_channel_rejection(
+            "ssh: connect to host s1 port 22: Connection refused"
+        ));
+        assert!(!is_gateway_channel_rejection(""));
     }
 }

@@ -82,13 +82,27 @@ fn reachability_of_remote_error(error: &RemoteError) -> Reachability {
         RemoteError::InvalidOutput(message) => {
             Reachability::Unknown(format!("node stdout is invalid: {message}"))
         }
-        RemoteError::SshClientFailure { stderr } => Reachability::Unknown(append_stderr(
-            format!(
-                "ssh exited {}; the remote command may have started and the result is unknown",
-                remote::SSH_CLIENT_FAILURE_EXIT_CODE
-            ),
-            stderr,
-        )),
+        RemoteError::SshClientFailure { stderr } => {
+            // The instabox gateway refuses to open a channel before the
+            // command runs (sleeping/cooldown machine). That is the one 255
+            // case that proves nothing was dispatched, so it is unreachable.
+            if remote::is_gateway_channel_rejection(stderr) {
+                Reachability::Unreachable(append_stderr(
+                    "the ssh gateway refused to open a channel; the remote command did not run"
+                        .into(),
+                    stderr,
+                ))
+            } else {
+                Reachability::Unknown(append_stderr(
+                    format!(
+                        "ssh exited {}; the remote command may have started and the result is \
+                         unknown",
+                        remote::SSH_CLIENT_FAILURE_EXIT_CODE
+                    ),
+                    stderr,
+                ))
+            }
+        }
     }
 }
 
@@ -435,6 +449,8 @@ fn print_profile_errors(status: &Value) {
 pub fn status_cached(ctx: &Context, hosts: &[HostConfig], json_output: bool) -> i32 {
     let mut results = Vec::new();
     let mut read_error = false;
+    let stale_after =
+        crate::serve::stale_after_seconds(state::load_serve_interval(&ctx.config.state_dir));
     for host in hosts {
         match state::load_snapshot(&ctx.config.state_dir, &host.name) {
             Err(message) => {
@@ -480,7 +496,7 @@ pub fn status_cached(ctx: &Context, hosts: &[HostConfig], json_output: bool) -> 
                     Some(ok) => match parse_rfc3339(&ok.observed_at) {
                         Some(timestamp) => {
                             let age = (now_seconds() - timestamp).max(0);
-                            let stale = age > state::STALE_AFTER_SECONDS;
+                            let stale = age > stale_after;
                             format!(
                                 "last ok {} ago{}",
                                 format_age(age),
@@ -1778,6 +1794,35 @@ mod tests {
         let wait = RemoteError::Wait("wait for ssh: interrupted".into());
         assert!(matches!(
             reachability_of_remote_error(&wait),
+            Reachability::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn gateway_channel_refusal_is_unreachable_not_unknown() {
+        // The instabox gateway prints both phrases on one line before any
+        // remote command runs; that is the only 255 case we may report as
+        // unreachable. A plain ssh failure still cannot prove the command
+        // did not run and must stay unknown.
+        let refusal = RemoteError::SshClientFailure {
+            stderr: "channel 0: open failed: administratively prohibited: \
+                     machine is cooling it down; it can wake again at \
+                     2026-11-28T10:00:00Z\n"
+                .into(),
+        };
+        match reachability_of_remote_error(&refusal) {
+            Reachability::Unreachable(message) => {
+                assert!(message.contains("gateway"), "{message}");
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("gateway refusal must be unreachable, got {other:?}"),
+        }
+
+        let plain = RemoteError::SshClientFailure {
+            stderr: "ssh: connect to host s1 port 22: Connection refused\n".into(),
+        };
+        assert!(matches!(
+            reachability_of_remote_error(&plain),
             Reachability::Unknown(_)
         ));
     }

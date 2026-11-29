@@ -1,0 +1,48 @@
+# status center - systemd unit template.
+#
+# Repository-only template; nothing in the build, tests or CI installs it. It
+# is usable only after the separately authorized T4 deployment creates the
+# dedicated user/group, the files below and the versioned binary. See
+# fleet/README.md for the expected layout, ownership and modes.
+#
+# Replace @SHA@ in ExecStart with the release commit SHA before installing.
+# The binary is the static x86_64-unknown-linux-musl build; no /usr/local/bin
+# symlink is used, so `systemctl cat` names the exact running build.
+
+[Unit]
+Description=gha-fleet read-only status center
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gha-fleet
+Group=gha-fleet
+# Required (no leading '-'): systemd reads this file as root before dropping
+# privileges, and the unit must fail rather than run the sleep gate without keys.
+EnvironmentFile=/etc/gha-fleet/instabox.env
+# Bare `serve` uses the default 300-second interval. --dir is written out so
+# the config location does not depend on GHA_FLEET_DIR in the service manager's
+# environment.
+ExecStart=/opt/gha-fleet/@SHA@/gha-fleet --dir /etc/gha-fleet serve
+Restart=on-failure
+RestartSec=10s
+# T4 v1 only collects snapshots; this cap bounds one round of concurrent status
+# replies. The completion criterion records the measured resident set.
+MemoryMax=32M
+# Creates /var/lib/gha-fleet owned by the service user and makes it the
+# writable state path under ProtectSystem=strict. fleet.toml's state_dir must
+# stay /var/lib/gha-fleet.
+StateDirectory=gha-fleet
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

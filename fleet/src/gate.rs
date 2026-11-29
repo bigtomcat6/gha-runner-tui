@@ -1,12 +1,9 @@
-//! The instabox sleep gate: do not open SSH to a host that is not running.
+//! The instabox sleep gate: do not open SSH or exec to a host that is not running.
 
 use std::time::Duration;
 
+use crate::api;
 use crate::config::HostConfig;
-
-pub const DEFAULT_API_BASE: &str = "https://api.instabox.sh";
-pub const API_BASE_ENV: &str = "GHA_FLEET_INSTABOX_API_BASE";
-pub const API_TIMEOUT_SECONDS: u64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
@@ -23,62 +20,31 @@ pub struct Gate {
 
 impl Gate {
     pub fn from_env() -> Result<Self, String> {
-        #[cfg(debug_assertions)]
-        if let Ok(value) = std::env::var(API_BASE_ENV) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Self::new(value);
-            }
-        }
-        Self::new(DEFAULT_API_BASE)
+        Self::new(&api::base_url()?)
     }
 
     pub fn new(base: &str) -> Result<Self, String> {
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err(format!(
-                "instabox API base {base:?} must start with http:// or https://"
-            ));
-        }
-        if base.contains(char::is_whitespace) {
-            return Err(format!("instabox API base {base:?} contains whitespace"));
-        }
         Ok(Gate {
-            base: base.trim_end_matches('/').to_string(),
+            base: api::validate_base(base)?,
         })
     }
 
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Read the machine's state. Every uncertain answer is an error: `serve`
+    /// must not fall through to an exec when it cannot prove the host is up.
     pub fn check(&self, host: &HostConfig) -> GateOutcome {
         let Some(machine_id) = &host.instabox_machine_id else {
             return GateOutcome::Open;
         };
-        let key_env = match &host.instabox_api_key_env {
-            Some(name) => name,
-            None => {
-                return GateOutcome::Error(format!(
-                    "host {}: instabox_machine_id is set but instabox_api_key_env is missing",
-                    host.name
-                ))
-            }
-        };
-        let key = match std::env::var(key_env) {
-            Ok(key) if !key.trim().is_empty() => key,
-            _ => {
-                return GateOutcome::Error(format!(
-                    "host {}: environment variable {key_env} is missing or empty",
-                    host.name
-                ))
-            }
+        let key = match api::api_key(host) {
+            Ok(key) => key,
+            Err(message) => return GateOutcome::Error(message),
         };
         let url = format!("{}/v1/machines/{}", self.base, machine_id);
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(API_TIMEOUT_SECONDS)))
-            // Never follow redirects: a redirect could carry X-API-Key to a
-            // different origin. Seeing every status here also lets us reject
-            // non-2xx before reading any response body.
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build();
-        let agent: ureq::Agent = config.into();
+        let agent = api::agent(Duration::from_secs(api::MACHINE_TIMEOUT_SECONDS));
         let response = agent.get(&url).header("X-API-Key", &key).call();
         match response {
             Ok(mut response) => {
@@ -142,5 +108,13 @@ mod tests {
         assert!(Gate::new("http://127.0.0.1:1234/").is_ok());
         assert!(Gate::new("ftp://example.com").is_err());
         assert!(Gate::new("https://a b").is_err());
+    }
+
+    #[test]
+    fn exposes_the_base_for_the_exec_client() {
+        assert_eq!(
+            Gate::new("http://127.0.0.1:1234/").unwrap().base(),
+            "http://127.0.0.1:1234"
+        );
     }
 }

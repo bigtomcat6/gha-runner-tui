@@ -715,6 +715,30 @@ fn plan_conflict_is_rejected_exit_1() {
 }
 
 #[test]
+fn gateway_channel_refusal_is_unreachable_exit_1() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_stderr(
+        "s1",
+        "status",
+        "channel 0: open failed: administratively prohibited: machine is cooling it \
+         down; it can wake again at 2026-11-28T10:00:00Z\n",
+    )
+    .write_exit("s1", "status", 255);
+    let output = env.run_yes(&["status", "--host", "s1", "--json"], &[]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let json = parse_hosts_json(&stdout(&output));
+    assert_eq!(host_reachability(&json, "s1"), "unreachable");
+    let error = host_error(&json, "s1").unwrap();
+    assert!(error.contains("gateway"), "{error}");
+    assert!(error.contains("did not run"), "{error}");
+    assert_eq!(
+        env.argv_log("s1").matches("CALL s1.status").count(),
+        1,
+        "the gateway refusal must not be retried"
+    );
+}
+
+#[test]
 fn ambiguous_255_without_evidence_is_unknown_not_unreachable() {
     let env = TestEnv::new(vec![FakeHost::new("s1")]);
     env.write_exit("s1", "status", 255);

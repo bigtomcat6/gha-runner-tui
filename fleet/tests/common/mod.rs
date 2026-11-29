@@ -326,15 +326,39 @@ pub fn read_fixture(name: &str) -> String {
     fs::read_to_string(fixture(name)).expect("fixture")
 }
 
-/// Small local HTTP server for the instabox gate tests.
+/// Small local HTTP server for the instabox gate and api-exec tests.
+///
+/// Responses are chosen from a mutable route table, so one test can change an
+/// answer between rounds. Every request's method, path, headers and body are
+/// recorded; `requests()` keeps the original method/path request-line view
+/// the gate tests use.
+#[derive(Debug, Clone)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+struct Route {
+    method: String,
+    path_prefix: String,
+    status_line: String,
+    extra_headers: String,
+    body: String,
+}
+
 pub struct MockApi {
     pub base: String,
-    requests: Arc<Mutex<Vec<String>>>,
+    routes: Arc<Mutex<Vec<Route>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MockApi {
+    /// One answer for every request, regardless of method and path.
     pub fn start(body: &str) -> Self {
         Self::start_response("200 OK", "", body)
     }
@@ -351,24 +375,23 @@ impl MockApi {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock api");
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
-        let status_line = status_line.to_string();
-        let extra_headers = extra_headers.to_string();
-        let body = body.to_string();
+        let routes = Arc::new(Mutex::new(vec![Route {
+            method: "ANY".into(),
+            path_prefix: String::new(),
+            status_line: status_line.to_string(),
+            extra_headers: extra_headers.to_string(),
+            body: body.to_string(),
+        }]));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let routes_for_thread = Arc::clone(&routes);
         let requests_for_thread = Arc::clone(&requests);
         let stop_for_thread = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             while !stop_for_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        handle_request(
-                            stream,
-                            &status_line,
-                            &extra_headers,
-                            &body,
-                            &requests_for_thread,
-                        );
+                        handle_request(stream, &routes_for_thread, &requests_for_thread);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -379,13 +402,42 @@ impl MockApi {
         });
         MockApi {
             base: format!("http://{addr}"),
+            routes,
             requests,
             stop,
             handle: Some(handle),
         }
     }
 
+    /// Replace (or add) the answer for one method and path prefix. The most
+    /// specific prefix wins, so `start`'s catch-all stays a fallback.
+    pub fn set_route(&self, method: &str, path_prefix: &str, status_line: &str, body: &str) {
+        let route = Route {
+            method: method.to_string(),
+            path_prefix: path_prefix.to_string(),
+            status_line: status_line.to_string(),
+            extra_headers: String::new(),
+            body: body.to_string(),
+        };
+        let mut routes = self.routes.lock().unwrap();
+        routes.retain(|existing| {
+            !(existing.method == route.method && existing.path_prefix == route.path_prefix)
+        });
+        routes.insert(0, route);
+    }
+
+    /// Request lines (`METHOD /path HTTP/1.1`), the view the older gate tests
+    /// assert on.
     pub fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| format!("{} {} HTTP/1.1", request.method, request.path))
+            .collect()
+    }
+
+    pub fn recorded(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -402,21 +454,19 @@ impl Drop for MockApi {
 
 fn handle_request(
     mut stream: TcpStream,
-    status_line: &str,
-    extra_headers: &str,
-    body: &str,
-    requests: &Arc<Mutex<Vec<String>>>,
+    routes: &Arc<Mutex<Vec<Route>>>,
+    requests: &Arc<Mutex<Vec<RecordedRequest>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let mut request = String::new();
+    let mut header = String::new();
     let mut buffer = [0_u8; 1024];
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !request.contains("\r\n\r\n") && Instant::now() < deadline {
+    while !header.contains("\r\n\r\n") && Instant::now() < deadline {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                request.push_str(&String::from_utf8_lossy(&buffer[..n]));
-                if request.len() > 8192 {
+                header.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                if header.len() > 16384 {
                     break;
                 }
             }
@@ -433,10 +483,65 @@ fn handle_request(
             Err(_) => break,
         }
     }
-    requests
-        .lock()
-        .unwrap()
-        .push(request.lines().next().unwrap_or("").to_string());
+    let (header, body) = match header.split_once("\r\n\r\n") {
+        Some((head, body)) => (head.to_string(), body.to_string()),
+        None => (header, String::new()),
+    };
+    let content_length = header
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body_bytes = body.as_bytes().to_vec();
+    while body_bytes.len() < content_length && Instant::now() < deadline {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => body_bytes.extend_from_slice(&buffer[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let request_line = header.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    requests.lock().unwrap().push(RecordedRequest {
+        method: method.clone(),
+        path: path.clone(),
+        headers: header,
+        body,
+    });
+    let route = {
+        let routes = routes.lock().unwrap();
+        routes
+            .iter()
+            .filter(|route| route.method == "ANY" || route.method.as_str() == method.as_str())
+            .filter(|route| path.starts_with(&route.path_prefix))
+            .max_by_key(|route| route.path_prefix.len())
+            .cloned()
+    };
+    let (status_line, extra_headers, body) = match route {
+        Some(route) => (route.status_line, route.extra_headers, route.body),
+        None => (
+            "404 Not Found".to_string(),
+            String::new(),
+            "{\"error\":\"no route\"}".to_string(),
+        ),
+    };
     let response = format!(
         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
