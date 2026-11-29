@@ -4,13 +4,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::bundle::{read_host_dir, Bundle, BundleState};
 use crate::contract::ExportProfile;
 
-pub const STALE_AFTER_SECONDS: i64 = 3 * 300;
+/// Process-wide counter for unique staging file names in atomic writes.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct ExpectedState {
@@ -260,7 +263,7 @@ pub fn snapshot_path(state_dir: &Path, host: &str) -> PathBuf {
     state_dir.join("snapshots").join(format!("{host}.json"))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
     pub last_ok: Option<SnapshotOk>,
@@ -268,7 +271,7 @@ pub struct Snapshot {
     pub last_attempt: Option<SnapshotAttempt>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotOk {
     #[serde(default)]
     pub observed_at: String,
@@ -276,7 +279,7 @@ pub struct SnapshotOk {
     pub status: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotAttempt {
     #[serde(default)]
     pub at: String,
@@ -284,6 +287,98 @@ pub struct SnapshotAttempt {
     pub reachability: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// The serve interval the last `serve` process ran with. `status --cached`
+/// reads it to decide what "3 periods" means; without a marker the default
+/// serve interval applies, so snapshots stay readable across versions.
+pub const DEFAULT_SERVE_INTERVAL_SECONDS: u64 = 300;
+
+pub fn serve_interval_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("serve.json")
+}
+
+pub fn load_serve_interval(state_dir: &Path) -> u64 {
+    let path = serve_interval_path(state_dir);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return DEFAULT_SERVE_INTERVAL_SECONDS,
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return DEFAULT_SERVE_INTERVAL_SECONDS,
+    };
+    value
+        .get("interval_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_SERVE_INTERVAL_SECONDS)
+}
+
+/// `<state_dir>/snapshots/<host>.json`, atomically replaced: a unique staging
+/// file in the same directory is written, fsynced and renamed over the target,
+/// so a reader never observes a half-written snapshot and the previous content
+/// stays visible until the rename.
+pub fn write_snapshot(state_dir: &Path, host: &str, snapshot: &Snapshot) -> Result<(), String> {
+    write_json_atomic(
+        &state_dir.join("snapshots"),
+        &format!("{host}.json"),
+        snapshot,
+    )
+}
+
+/// `<state_dir>/serve.json`, written atomically at startup so a crash cannot
+/// leave a half-written interval behind.
+pub fn write_serve_interval(state_dir: &Path, interval_seconds: u64) -> Result<(), String> {
+    let value = json!({ "interval_seconds": interval_seconds });
+    write_json_atomic(state_dir, "serve.json", &value)
+}
+
+fn write_json_atomic(
+    dir: &Path,
+    file_name: &str,
+    value: &impl serde::Serialize,
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let mut bytes = serde_json::to_vec(value).map_err(|e| format!("serialize {file_name}: {e}"))?;
+    bytes.push(b'\n');
+    let (temp_path, mut file) = loop {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = dir.join(format!(
+            ".{file_name}.{pid}-{counter}.tmp",
+            pid = std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // Name the stable destination, not the unique staging path: a
+            // persistent failure must deduplicate in serve's logs.
+            Err(e) => {
+                return Err(format!(
+                    "create staging file for {}: {e}",
+                    dir.join(file_name).display()
+                ))
+            }
+        }
+    };
+    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "write staging file for {}: {e}",
+            dir.join(file_name).display()
+        ));
+    }
+    if let Err(e) = fs::rename(&temp_path, dir.join(file_name)) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("rename {}: {e}", dir.join(file_name).display()));
+    }
+    Ok(())
 }
 
 pub fn load_snapshot(state_dir: &Path, host: &str) -> Result<Option<Snapshot>, String> {
@@ -440,6 +535,77 @@ mod tests {
         assert_eq!(foreign_contents, "not ours\n");
         assert!(leftovers.is_empty(), "staging files remain: {leftovers:?}");
         retry.unwrap();
+    }
+
+    #[test]
+    fn snapshot_write_replaces_atomically_and_keeps_old_readers_intact() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = temp_dir("snapshot-atomic");
+        let first = Snapshot {
+            last_ok: Some(SnapshotOk {
+                observed_at: "2026-11-27T00:00:00Z".into(),
+                status: Some(json!({"profiles": []})),
+            }),
+            last_attempt: Some(SnapshotAttempt {
+                at: "2026-11-27T00:00:00Z".into(),
+                reachability: "ok".into(),
+                error: None,
+            }),
+        };
+        write_snapshot(&root, "s1", &first).unwrap();
+        let path = snapshot_path(&root, "s1");
+        let inode_before = fs::metadata(&path).unwrap().ino();
+        let old_text = fs::read_to_string(&path).unwrap();
+        // A reader that opened the old file must keep seeing the old bytes:
+        // the replacement is a rename, never an in-place truncate.
+        let old_handle = fs::File::open(&path).unwrap();
+
+        let second = Snapshot {
+            last_ok: None,
+            last_attempt: Some(SnapshotAttempt {
+                at: "2026-11-27T00:01:00Z".into(),
+                reachability: "unknown".into(),
+                error: Some("status output is not valid JSON".into()),
+            }),
+        };
+        write_snapshot(&root, "s1", &second).unwrap();
+        let inode_after = fs::metadata(&path).unwrap().ino();
+        let new_text = fs::read_to_string(&path).unwrap();
+        let mut opened_old = String::new();
+        use std::io::Read as _;
+        let mut handle = old_handle;
+        handle.read_to_string(&mut opened_old).unwrap();
+
+        let leftovers: Vec<_> = fs::read_dir(root.join("snapshots"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        let parsed: Snapshot = serde_json::from_str(&new_text).unwrap();
+        let old_handle_text = opened_old.clone();
+        fs::remove_dir_all(root).unwrap();
+
+        assert_ne!(inode_before, inode_after, "file was overwritten in place");
+        assert_eq!(old_handle_text, old_text, "old readers saw new bytes");
+        assert_eq!(parsed.last_ok, None);
+        assert_eq!(parsed.last_attempt.unwrap().reachability, "unknown");
+        assert!(leftovers.is_empty(), "staging files remain: {leftovers:?}");
+    }
+
+    #[test]
+    fn serves_interval_marker_and_defaults() {
+        let root = temp_dir("serve-interval");
+        assert_eq!(load_serve_interval(&root), DEFAULT_SERVE_INTERVAL_SECONDS);
+        write_serve_interval(&root, 45).unwrap();
+        assert_eq!(load_serve_interval(&root), 45);
+        fs::write(serve_interval_path(&root), "not json").unwrap();
+        assert_eq!(load_serve_interval(&root), DEFAULT_SERVE_INTERVAL_SECONDS);
+        fs::write(serve_interval_path(&root), r#"{"interval_seconds":0}"#).unwrap();
+        assert_eq!(load_serve_interval(&root), DEFAULT_SERVE_INTERVAL_SECONDS);
+        fs::write(serve_interval_path(&root), r#"{"interval_seconds":60}"#).unwrap();
+        assert_eq!(load_serve_interval(&root), 60);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

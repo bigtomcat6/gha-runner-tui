@@ -60,7 +60,8 @@ host. Runtime and adopt `--match` values are limited to
   --no-github`. The JSON form passes the node's status object through as
   `"status"`. `--cached` reads `<state_dir>/snapshots/<host>.json` written by
   `serve` (T4); no snapshot is reported as such, with a stale marker after
-  three 300-second periods.
+  three actual serve periods (the default 300-second interval makes that 900
+  seconds).
 - `plan [--prune]` — dry-run `apply` per host; prints actions and the opaque
   node `plan_id`. Hosts without expected-state files are skipped. An empty or
   missing directory plus `--prune` refuses the whole run because an empty
@@ -128,8 +129,12 @@ https://api.instabox.sh/v1/machines/{id}` with `X-API-Key` is called before
 each SSH (15 second timeout). A state other than `running` yields
 `asleep(<state>)` and no SSH. A missing/empty key environment variable is a
 host error and no SSH. Hosts without a machine id are not checked; one note is
-printed on stderr. In debug/test builds the API base can be overridden with
-`GHA_FLEET_INSTABOX_API_BASE` (HTTP is accepted for local mock servers);
+printed on stderr. `serve` uses a stricter form for api-exec: the GET must
+return exactly HTTP 200 and a response `id` equal to `instabox_machine_id`, so
+a mismatched or unidentified machine is an error and no exec POST is sent.
+The SSH commands keep the legacy state-only check above. In debug/test builds
+the API base can be overridden with `GHA_FLEET_INSTABOX_API_BASE` (HTTP is
+accepted for local mock servers);
 release builds always use `https://api.instabox.sh`.
 
 ## Partner contract fixtures
@@ -149,3 +154,65 @@ honored), compares object schemas with our fixture, and drives the same golden
 through fake-ssh center flows. The default path is used when `GOLDEN_DIR` is
 unset; either path must exist, and the test fails when it is missing instead of
 skipping.
+
+## Service unit template
+
+`deploy/gha-fleet.service` is a repository-only systemd template for the
+read-only `serve` snapshot collector on the center host. Nothing in the build,
+tests or CI installs it, and no gha-fleet command writes it to
+`/etc/systemd/system`; installation is part of the separately authorized T4
+deployment.
+
+`ExecStart` names the binary absolutely and per release:
+
+```ini
+ExecStart=/opt/gha-fleet/@SHA@/gha-fleet --dir /etc/gha-fleet serve
+```
+
+Before installing, replace `@SHA@` with the release commit SHA of the static
+`x86_64-unknown-linux-musl` binary. Keeping one directory per SHA makes the
+running version visible in `systemctl cat`, and a rollback becomes a SHA edit
+plus `systemctl daemon-reload`. The unit runs the bare
+`gha-fleet --dir /etc/gha-fleet serve`, whose default interval is
+300 seconds; `--interval-seconds` is intentionally not in the unit.
+
+`User=` and `Group=` are the dedicated `gha-fleet` system user, which needs
+no login shell and no SSH key. The center does not need an SSH identity, SSH
+alias, known_hosts entry, or `hosts/<host>/profiles` tree:
+`serve` reads only the top-level `state_dir` and each host's
+`instabox_machine_id`, `instabox_api_key_env`, `cli`, `config` and
+`timeout_seconds` from the shared `fleet.toml`. The shared parser still
+requires an `ssh` string, but `serve` never connects with it. Expected state
+stays in the Mac git repository, and `serve` does not write to runner nodes.
+With the default 300-second interval, `status --cached` reports the `last_ok`
+age and marks a snapshot stale once it is more than 900 seconds old (three
+periods).
+
+`EnvironmentFile=/etc/gha-fleet/instabox.env` has no leading `-`,
+so systemd refuses to start when the file is absent. systemd reads it as root
+before dropping privileges. The file must define every environment variable
+named by `instabox_api_key_env`; keys never belong in `fleet.toml`, the unit,
+or this repository, and no sample env file is shipped. `MemoryMax=32M`,
+`Restart=on-failure`, `RestartSec=10s` and `StateDirectory=gha-fleet`
+bound the loop; `StateDirectory` also makes the state directory writable under
+`ProtectSystem=strict`.
+
+### Center layout
+
+| Path | Owner:group | Mode | Purpose |
+|---|---|---|---|
+| `/opt/gha-fleet/@SHA@/gha-fleet` | `root:root` | `0755` | Static release binary; parent directories are also root-owned and traversable. |
+| `/etc/systemd/system/gha-fleet.service` | `root:root` | `0644` | Installed copy of this template after replacing `@SHA@`. |
+| `/etc/gha-fleet` | `root:gha-fleet` | `0750` | Config directory; no `hosts/` subtree is needed. |
+| `/etc/gha-fleet/fleet.toml` | `root:gha-fleet` | `0640` | Shared host config; `state_dir` must be `/var/lib/gha-fleet`. |
+| `/etc/gha-fleet/instabox.env` | `gha-fleet:gha-fleet` | `0600` | Required key material, created by the operator once deployment is authorized. |
+| `/var/lib/gha-fleet` | `gha-fleet:gha-fleet` | `0700` | `serve.lock` and `snapshots/<host>.json`; created by `StateDirectory`. |
+
+Runtime files under the state directory inherit `UMask=0077` and are normally
+`0600`. Because the directory is `0700`, run `status --cached` as gha-fleet
+or root (for example with `sudo -u gha-fleet`); an ordinary login
+user cannot read the snapshots. The table is a deployment specification, not
+evidence that any of it exists on the center: this change creates no user, key
+file, center directory or installed unit, and the template is statically
+validated only. A real systemd start and the measured 32 MiB resident set
+remain deployment gates.

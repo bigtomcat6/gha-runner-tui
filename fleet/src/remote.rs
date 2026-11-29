@@ -1,9 +1,14 @@
 //! Running the node CLI over SSH.
 
+use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Read, Write};
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::HostConfig;
@@ -15,11 +20,70 @@ pub const CONNECT_TIMEOUT_SECONDS: u64 = 10;
 /// remote command did not run.
 pub const SSH_CLIENT_FAILURE_EXIT_CODE: i32 = 255;
 
+static SSH_CLIENT_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone)]
 pub struct RawReply {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// The diagnostics of a failed ssh invocation, with the two records kept
+/// distinct.
+///
+/// `text` is for humans: OpenSSH's own log (captured with `ssh -E`) followed by
+/// the remote command's stderr, which ssh forwards unchanged.
+///
+/// `gateway_channel_rejection` is computed only from the local `-E` log, and
+/// only when both the remote stdout and stderr are empty. A remote command can
+/// print anything to its own stderr, including a fake channel refusal, so
+/// remote text never sets this flag.
+#[derive(Debug, Clone)]
+pub struct SshFailure {
+    text: String,
+    gateway_channel_rejection: bool,
+}
+
+impl SshFailure {
+    fn from_ssh(client_log: &str, remote_stderr: &str, stdout_empty: bool) -> Self {
+        let gateway_channel_rejection = stdout_empty
+            && remote_stderr.is_empty()
+            && gateway_channel_refusal_in_client_log(client_log);
+        let mut text = String::with_capacity(client_log.len() + remote_stderr.len() + 1);
+        text.push_str(client_log);
+        if !remote_stderr.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(remote_stderr);
+        }
+        Self {
+            text,
+            gateway_channel_rejection,
+        }
+    }
+}
+
+impl Deref for SshFailure {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Unit tests in `commands` build a failure directly from what they want the
+/// ssh client to have logged; production code always goes through
+/// `SshFailure::from_ssh` so untrusted remote text cannot reach the flag.
+#[cfg(test)]
+impl From<&str> for SshFailure {
+    fn from(value: &str) -> Self {
+        Self {
+            text: value.to_string(),
+            gateway_channel_rejection: gateway_channel_refusal_in_client_log(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,11 +97,12 @@ pub enum RemoteError {
     Signal(Option<i32>),
     /// The node's stdout could not be decoded or was not valid UTF-8.
     InvalidOutput(String),
-    /// ssh itself exited 255. ssh shares its stderr with the remote command and
-    /// reports remote exit 255 the same way, so no output can prove that the
-    /// remote command never started. Every 255 stays unknown.
+    /// ssh itself exited 255. ssh reports a remote command that exited 255 the
+    /// same way, so the status alone cannot prove that the command never
+    /// started. Only a channel refusal recorded in ssh's own `-E` log, with
+    /// empty remote stdout and stderr, is treated as a gateway refusal.
     SshClientFailure {
-        stderr: String,
+        stderr: SshFailure,
     },
     /// Waiting for or communicating with the local ssh process failed.
     Wait(String),
@@ -63,8 +128,18 @@ pub fn execute(
     remote_args: &[String],
     stdin: Option<&str>,
 ) -> Result<RawReply, RemoteError> {
+    let client_log = SshClientLog::create()
+        .map_err(|e| RemoteError::Spawn(format!("create ssh client log: {e}")))?;
     let mut command = Command::new("ssh");
     command
+        // Keep OpenSSH's own diagnostics away from the remote command's
+        // stderr, which ssh otherwise forwards to the same pipe.
+        .arg("-E")
+        .arg(client_log.path())
+        // Keep the stock refusal record without peer-controlled debug text.
+        .args(["-o", "LogLevel=INFO"])
+        // Keep channel 0 for this command's session, not forwarding or mux.
+        .args(["-o", "ClearAllForwardings=yes", "-S", "none"])
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
@@ -118,8 +193,9 @@ pub fn execute(
         return Err(RemoteError::Signal(status.signal()));
     };
     if exit_code == SSH_CLIENT_FAILURE_EXIT_CODE {
+        let client_log_text = client_log.read_lossy();
         return Err(RemoteError::SshClientFailure {
-            stderr: stderr_text,
+            stderr: SshFailure::from_ssh(&client_log_text, &stderr_text, stdout_bytes.is_empty()),
         });
     }
     let stdout_text = match String::from_utf8(stdout_bytes) {
@@ -136,6 +212,56 @@ pub fn execute(
         stdout: stdout_text,
         stderr: stderr_text,
     })
+}
+
+/// A per-invocation file for OpenSSH's `-E` log.
+///
+/// The file is created with `create_new` before ssh starts, so a stale or
+/// attacker-planted path can never be followed. OpenSSH appends its own
+/// diagnostics here; the remote command's stderr keeps using the pipe.
+struct SshClientLog {
+    path: PathBuf,
+}
+
+impl SshClientLog {
+    fn create() -> io::Result<Self> {
+        loop {
+            let sequence = SSH_CLIENT_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "gha-fleet-ssh-log-{}-{sequence}.log",
+                std::process::id()
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_lossy(&self) -> String {
+        std::fs::read(&self.path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for SshClientLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Own all pipe ends here so they close on timeout, even if an SSH descendant
@@ -276,9 +402,53 @@ pub fn stderr_tail(stderr: &str) -> Option<String> {
         .map(|line| line.chars().take(300).collect())
 }
 
+/// The instabox gateway refuses to open an SSH channel for a machine that is
+/// sleeping or cooling down:
+///
+/// ```text
+/// channel 0: open failed: administratively prohibited: ... cooling it down ...
+/// ```
+///
+/// That refusal happens before the remote command is dispatched, so unlike a
+/// generic ssh exit 255 it proves the command never ran. It is the one 255
+/// case the centre may report as `unreachable` instead of `unknown`.
+///
+/// Only OpenSSH's own log, captured separately with `-E`, is inspected. The
+/// remote command's stderr shares ssh's stderr pipe and can imitate this text,
+/// and a non-empty remote stdout proves the command ran, so neither can make
+/// this return true.
+///
+/// A refusal reported by a `ProxyJump`/`ProxyCommand` child can bypass the
+/// direct client's `-E` log, so those failures stay `unknown`.
+pub fn is_gateway_channel_rejection(failure: &SshFailure) -> bool {
+    failure.gateway_channel_rejection
+}
+
+fn gateway_channel_refusal_in_client_log(client_log: &str) -> bool {
+    for line in client_log.lines() {
+        if let Some(reason) = line.strip_prefix("channel 0: open failed: ") {
+            return reason == "administratively prohibited"
+                || reason.starts_with("administratively prohibited: ");
+        }
+        // OpenSSH can log multiline peer text. Don't treat a continuation
+        // of a disconnect, negotiation error, or LogVerbose-tagged log as proof.
+        if line.starts_with("Received disconnect from ")
+            || line.starts_with("Unable to negotiate with ")
+            || line.starts_with("debug")
+            || line.contains("():")
+        {
+            break;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::{
+        gateway_channel_refusal_in_client_log, is_gateway_channel_rejection, shell_quote,
+        SshFailure,
+    };
 
     #[test]
     fn quotes_plain_and_embedded_single_quotes() {
@@ -286,5 +456,57 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote("$(x)"), "'$(x)'");
+    }
+
+    #[test]
+    fn gateway_channel_refusal_is_detected() {
+        assert!(gateway_channel_refusal_in_client_log(
+            "channel 0: open failed: administratively prohibited: cooling it down\r\n\
+             Received disconnect from 192.0.2.1 port 22:11: closed\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "channel 1: open failed: administratively prohibited: other channel\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "channel 0: open failed: connect failed: administratively prohibited\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "Received disconnect from 192.0.2.1 port 22:11: closed\r\n\
+             channel 0: open failed: administratively prohibited\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "open failed\nadministratively prohibited"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "node: open failed for profile a"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "node: administratively prohibited"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "ssh: connect to host s1 port 22: Connection refused"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(""));
+    }
+
+    #[test]
+    fn only_empty_remote_output_with_a_client_log_refusal_proves_no_execution() {
+        let refusal = "channel 0: open failed: administratively prohibited: cooling it down\n";
+
+        let proven = SshFailure::from_ssh(refusal, "", true);
+        assert!(is_gateway_channel_rejection(&proven));
+
+        // Remote stderr can mimic the client log, so it never proves refusal.
+        let remote_imitation = SshFailure::from_ssh(
+            refusal,
+            "channel 0: open failed: administratively prohibited: fake\n",
+            true,
+        );
+        assert!(!is_gateway_channel_rejection(&remote_imitation));
+
+        // Remote stdout proves the command ran, even if the log contains a
+        // refusal line.
+        let with_stdout = SshFailure::from_ssh(refusal, "", false);
+        assert!(!is_gateway_channel_rejection(&with_stdout));
     }
 }
