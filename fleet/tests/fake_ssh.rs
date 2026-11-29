@@ -740,11 +740,29 @@ fn gateway_channel_refusal_is_unreachable_exit_1() {
         log.contains("ARG -E"),
         "ssh diagnostics must use a separate client log:\n{log}"
     );
+    assert!(log.contains("ARG ClearAllForwardings=yes\n"), "{log}");
+    assert!(log.contains("ARG -S\nARG none\n"), "{log}");
     assert_eq!(
         log.matches("CALL s1.status").count(),
         1,
         "the gateway refusal must not be retried"
     );
+}
+
+#[test]
+fn disconnect_diagnostic_is_unknown_not_a_gateway_refusal() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    env.write_client_log(
+        "s1",
+        "status",
+        "Received disconnect from 192.0.2.1 port 22:11: channel 0: open failed: \
+         administratively prohibited\r\nDisconnected from 192.0.2.1 port 22\r\n",
+    )
+    .write_exit("s1", "status", 255);
+    let output = env.run_yes(&["status", "--host", "s1", "--json"], &[]);
+    let json = parse_hosts_json(&stdout(&output));
+    assert_eq!(host_reachability(&json, "s1"), "unknown");
+    assert_eq!(code(&output), 3, "stderr: {}", stderr(&output));
 }
 
 #[test]

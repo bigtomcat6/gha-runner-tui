@@ -136,6 +136,10 @@ pub fn execute(
         // stderr, which ssh otherwise forwards to the same pipe.
         .arg("-E")
         .arg(client_log.path())
+        // Keep the stock refusal record without peer-controlled debug text.
+        .args(["-o", "LogLevel=INFO"])
+        // Keep channel 0 for this command's session, not forwarding or mux.
+        .args(["-o", "ClearAllForwardings=yes", "-S", "none"])
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
@@ -414,18 +418,29 @@ pub fn stderr_tail(stderr: &str) -> Option<String> {
 /// and a non-empty remote stdout proves the command ran, so neither can make
 /// this return true.
 ///
-/// A refusal reported by a `ProxyJump`/`ProxyCommand` child or by a
-/// multiplexing master can bypass the direct client's `-E` log; those cases
-/// therefore stay `unknown` rather than being guessed as unreachable.
+/// A refusal reported by a `ProxyJump`/`ProxyCommand` child can bypass the
+/// direct client's `-E` log, so those failures stay `unknown`.
 pub fn is_gateway_channel_rejection(failure: &SshFailure) -> bool {
     failure.gateway_channel_rejection
 }
 
 fn gateway_channel_refusal_in_client_log(client_log: &str) -> bool {
-    client_log.lines().any(|line| {
-        let line = line.trim();
-        line.contains("open failed") && line.contains("administratively prohibited")
-    })
+    for line in client_log.lines() {
+        if let Some(reason) = line.strip_prefix("channel 0: open failed: ") {
+            return reason == "administratively prohibited"
+                || reason.starts_with("administratively prohibited: ");
+        }
+        // OpenSSH can log multiline peer text. Don't treat a continuation
+        // of a disconnect, negotiation error, or LogVerbose-tagged log as proof.
+        if line.starts_with("Received disconnect from ")
+            || line.starts_with("Unable to negotiate with ")
+            || line.starts_with("debug")
+            || line.contains("():")
+        {
+            break;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -445,10 +460,19 @@ mod tests {
 
     #[test]
     fn gateway_channel_refusal_is_detected() {
-        // Both phrases must appear on the same line; separate lines are not a
-        // single gateway refusal.
         assert!(gateway_channel_refusal_in_client_log(
-            "channel 0: open failed: administratively prohibited: cooling it down"
+            "channel 0: open failed: administratively prohibited: cooling it down\r\n\
+             Received disconnect from 192.0.2.1 port 22:11: closed\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "channel 1: open failed: administratively prohibited: other channel\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "channel 0: open failed: connect failed: administratively prohibited\r\n"
+        ));
+        assert!(!gateway_channel_refusal_in_client_log(
+            "Received disconnect from 192.0.2.1 port 22:11: closed\r\n\
+             channel 0: open failed: administratively prohibited\r\n"
         ));
         assert!(!gateway_channel_refusal_in_client_log(
             "open failed\nadministratively prohibited"
