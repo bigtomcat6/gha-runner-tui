@@ -72,6 +72,10 @@ func TestRepoPlaceholderExpandsSupportedFieldsWithoutMutatingProfile(t *testing.
 	if have := directorySet(got.Directories); !equalStringMap(have, wantDirs) {
 		t.Fatalf("directories = %v, want %v", have, wantDirs)
 	}
+	wantSources := []string{"/srv/model-router/ci", "/srv/cache"}
+	if !equalStringSlice(got.DockerSources, wantSources) {
+		t.Fatalf("docker sources = %v, want %v", got.DockerSources, wantSources)
+	}
 
 	// The in-memory profile must stay untouched: only the launch uses the copy.
 	if p.Docker.Env["TMPDIR"] != "/home/runner/ci/tmp/{repo}" || p.Docker.Env["PATH"] != "/opt/{repo}/bin:/usr/bin" {
@@ -124,6 +128,9 @@ func TestRepoPlaceholderUsesLongestContainerPrefix(t *testing.T) {
 	if have := directorySet(got.Directories); !equalStringMap(have, want) {
 		t.Fatalf("directories = %v, want %v", have, want)
 	}
+	if !equalStringSlice(got.DockerSources, []string{"/srv/inner"}) {
+		t.Fatalf("docker sources = %v", got.DockerSources)
+	}
 }
 
 func TestRepoPlaceholderDeduplicatesDirectories(t *testing.T) {
@@ -141,6 +148,9 @@ func TestRepoPlaceholderDeduplicatesDirectories(t *testing.T) {
 	}
 	if len(got.Directories) != 1 || got.Directories[0].Path != "/srv/cache/model-router" || got.Directories[0].Base != "/srv/cache" {
 		t.Fatalf("directories = %+v", got.Directories)
+	}
+	if !equalStringSlice(got.DockerSources, []string{"/srv/cache"}) {
+		t.Fatalf("docker sources = %v", got.DockerSources)
 	}
 }
 
@@ -392,12 +402,175 @@ loop:
 	}
 }
 
+func TestRepoPlaceholderIncludesAnonymousVolumesInLongestPrefix(t *testing.T) {
+	t.Parallel()
+	p := repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"TMPDIR": "/home/runner/cache/{repo}"}
+	// The destination-only volume shadows the outer bind mount. Its host has no
+	// absolute source, so the loop must reject creating that directory instead
+	// of mapping it through /srv/outer.
+	p.Docker.Volumes = []string{"/srv/outer:/home/runner", "/home/runner/cache"}
+	err := p.Validate()
+	if err == nil || !strings.Contains(err.Error(), "docker.env.TMPDIR") || !strings.Contains(err.Error(), "absolute host") {
+		t.Fatalf("expected anonymous deepest mount rejection, got %v", err)
+	}
+
+	// Docker normalizes the container destination, so an unclean but valid
+	// anonymous destination still shadows the outer mount.
+	p = repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"TMPDIR": "/home/runner/ci/{repo}"}
+	p.Docker.Volumes = []string{"/srv/outer:/home/runner", "/home/runner/ci/."}
+	err = p.Validate()
+	if err == nil || !strings.Contains(err.Error(), "docker.env.TMPDIR") || !strings.Contains(err.Error(), "absolute host") {
+		t.Fatalf("expected normalized anonymous shadow rejection, got %v", err)
+	}
+}
+
+func TestRepoPlaceholderValidatesAnonymousVolumeDestination(t *testing.T) {
+	t.Parallel()
+	p := repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"PATH": "/opt/{repo}/bin:/usr/bin"}
+	p.Docker.Volumes = []string{"/home/runner/{repo}/work", "relative-{repo}"}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("clean anonymous destination must be accepted: %v", err)
+	}
+	got, err := p.ExpandRepoPlaceholder()
+	if err != nil {
+		t.Fatalf("ExpandRepoPlaceholder returned error: %v", err)
+	}
+	if len(got.Volumes) != 2 || got.Volumes[0] != "/home/runner/model-router/work" || got.Volumes[1] != "relative-model-router" {
+		t.Fatalf("volumes = %v", got.Volumes)
+	}
+	if len(got.Directories) != 0 || len(got.DockerSources) != 0 {
+		t.Fatalf("anonymous volume must not create directories or sources: %+v", got)
+	}
+
+	p.Docker.Volumes = []string{"/home/runner/../{repo}"}
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "docker.volumes[0]") {
+		t.Fatalf("expected anonymous destination rejection, got %v", err)
+	}
+}
+
+func TestRepoPlaceholderChecksDockerVolumeSyntax(t *testing.T) {
+	t.Parallel()
+	bad := []string{
+		":/home/runner/ci",
+		"/srv/ci:",
+		"/srv/ci:/home/runner/ci:",
+		"/srv/ci:/home/runner/ci:ro:extra",
+		"/srv/ci:/home/runner/ci:ro,,z",
+	}
+	for _, volume := range bad {
+		t.Run(volume, func(t *testing.T) {
+			p := repoPlaceholderProfile("model-router")
+			p.Docker.Env = map[string]string{"PATH": "/opt/{repo}/bin:/usr/bin"}
+			p.Docker.Volumes = []string{volume}
+			if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "docker.volumes[0]") {
+				t.Fatalf("volume %q must be rejected, got %v", volume, err)
+			}
+		})
+	}
+
+	p := repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"PATH": "/opt/{repo}/bin:/usr/bin"}
+	p.Docker.Volumes = []string{"/srv/ci:/home/runner/ci:ro", "named:/home/runner/named", "/home/runner/anonymous", "relative-anonymous"}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("valid -v forms must be accepted: %v", err)
+	}
+}
+
+func TestRepoPlaceholderValidatesFixedHostAndMappedPath(t *testing.T) {
+	t.Parallel()
+	hosts := []string{
+		"/srv//cache",
+		"/srv/../cache",
+		"/srv/cache/",
+	}
+	for _, host := range hosts {
+		t.Run(host, func(t *testing.T) {
+			p := repoPlaceholderProfile("model-router")
+			p.Docker.Env = map[string]string{"TMPDIR": "/cache/{repo}"}
+			p.Docker.Volumes = []string{host + ":/cache"}
+			if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "docker.env.TMPDIR") {
+				t.Fatalf("fixed host %q must be rejected, got %v", host, err)
+			}
+		})
+	}
+
+	// A leading space is part of the authored host path, not whitespace to trim
+	// away. It is not absolute and must not be normalized into /srv/cache.
+	p := repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"TMPDIR": "/cache/{repo}"}
+	p.Docker.Volumes = []string{" /srv/cache:/cache"}
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "docker.env.TMPDIR") {
+		t.Fatalf("leading-space host must be rejected, got %v", err)
+	}
+
+	// The same authored host is accepted when no placeholder directory maps
+	// through it: unrelated mounts keep their existing behavior.
+	p = repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{"PATH": "/opt/{repo}/bin:/usr/bin"}
+	p.Docker.Volumes = []string{"/srv//cache:/cache"}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("unrelated fixed host must not be validated: %v", err)
+	}
+}
+
+func TestRepoPlaceholderCollectsOnlyAffectedDockerSources(t *testing.T) {
+	t.Parallel()
+	p := repoPlaceholderProfile("model-router")
+	p.Docker.Env = map[string]string{
+		"PATH":   "/opt/{repo}/bin:/usr/bin",
+		"TMPDIR": "/cache/{repo}",
+	}
+	p.Docker.Volumes = []string{
+		"/srv/cache:/cache",
+		"/srv/other:/other",
+		"/srv/{repo}/ci:/home/runner/ci",
+	}
+	p.Runner.Workdir = "/home/runner/ci/work/{repo}"
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+	got, err := p.ExpandRepoPlaceholder()
+	if err != nil {
+		t.Fatalf("ExpandRepoPlaceholder returned error: %v", err)
+	}
+	want := []string{"/srv/model-router/ci", "/srv/cache"}
+	if !equalStringSlice(got.DockerSources, want) {
+		t.Fatalf("docker sources = %v, want %v", got.DockerSources, want)
+	}
+
+	plain := repoPlaceholderProfile("model-router")
+	plain.Docker.Volumes = []string{"/srv/cache:/cache"}
+	plain.Docker.Env = map[string]string{"TMPDIR": "/home/runner/ci/tmp"}
+	plainExpansion, err := plain.ExpandRepoPlaceholder()
+	if err != nil {
+		t.Fatalf("ExpandRepoPlaceholder returned error: %v", err)
+	}
+	if len(plainExpansion.Directories) != 0 || len(plainExpansion.DockerSources) != 0 {
+		t.Fatalf("no-placeholder profile gained directory checks: %+v", plainExpansion)
+	}
+}
+
 func equalStringMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for key, value := range a {
 		if b[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
 			return false
 		}
 	}

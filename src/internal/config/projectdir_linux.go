@@ -5,17 +5,53 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"unsafe"
 )
 
-const projectDirOpenFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+const (
+	projectDirOpenFlags   = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	projectDirStageMode   = 0o700
+	projectDirRenameFlags = 0x1 // RENAME_NOREPLACE
+	projectDirRemoveDir   = 0x200
+	// projectDirMaxAttempts bounds retries after a concurrent publisher wins
+	// the first missing name. A competing loop normally needs one retry.
+	projectDirMaxAttempts = 8
+	// projectDirMaxStageNames bounds retries for an unpredictable private
+	// staging name in a trusted parent.
+	projectDirMaxStageNames = 8
+)
+
+var (
+	errProjectDirConflict  = errors.New("project directory appeared concurrently")
+	projectDirStageCounter atomic.Uint64
+)
+
+type projectDirHandle struct {
+	fd   int
+	name string
+	stat syscall.Stat_t
+}
+
+type projectStage struct {
+	parentFd int
+	name     string
+	rootFd   int
+	names    []string
+	built    int
+}
 
 // PrepareProjectDirectories ensures each target descends from its existing real
-// Base using an fd chain that never follows symlinks. Only segments the loop
-// creates are chowned and chmodded to the parent's uid, gid, and permission bits.
+// Base using an fd chain that never follows symlinks. The whole missing suffix
+// is built in a private staging directory on the same filesystem, initialized
+// with the existing parent's uid, gid and permission bits, and published with
+// an atomic no-replace rename. Existing directories are never metadata-mutated.
 func PrepareProjectDirectories(dirs []ProjectDirectory) error {
 	for _, dir := range dirs {
 		if err := prepareProjectDirectory(dir); err != nil {
@@ -26,56 +62,222 @@ func PrepareProjectDirectories(dirs []ProjectDirectory) error {
 }
 
 func prepareProjectDirectory(dir ProjectDirectory) error {
+	return prepareProjectDirectoryWithHook(dir, nil)
+}
+
+// prepareProjectDirectoryWithHook exposes the publication point to the tests.
+// Production always uses a nil hook.
+func prepareProjectDirectoryWithHook(dir ProjectDirectory, beforePublish func(destFd int, name string) error) error {
+	for attempt := 0; attempt < projectDirMaxAttempts; attempt++ {
+		err := prepareProjectDirectoryOnce(dir, beforePublish)
+		if errors.Is(err, errProjectDirConflict) {
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("project or staging paths changed concurrently too many times")
+}
+
+func prepareProjectDirectoryOnce(dir ProjectDirectory, beforePublish func(destFd int, name string) error) error {
 	if dir.Base == "" || dir.Path == "" {
 		return errors.New("base and path are required")
 	}
-	base := path.Clean(dir.Base)
-	target := path.Clean(dir.Path)
-	info, err := os.Lstat(base)
-	if err != nil {
-		return fmt.Errorf("base %s: %w", base, err)
+	if !path.IsAbs(dir.Base) || path.Clean(dir.Base) != dir.Base {
+		return fmt.Errorf("base %q must be an absolute clean path", dir.Base)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("base %s must be an existing real directory", base)
+	if !path.IsAbs(dir.Path) || path.Clean(dir.Path) != dir.Path {
+		return fmt.Errorf("path %q must be an absolute clean path", dir.Path)
 	}
-	segments, err := relativeProjectSegments(base, target)
+	segments, err := relativeProjectSegments(dir.Base, dir.Path)
 	if err != nil {
 		return err
 	}
-	if len(segments) == 0 {
-		return nil
-	}
-
-	baseFd, err := syscall.Open(base, projectDirOpenFlags, 0)
+	handles, err := openAbsoluteDirectoryChain(dir.Base)
 	if err != nil {
-		return fmt.Errorf("open base %s: %w", base, err)
+		return fmt.Errorf("base %s: %w", dir.Base, err)
 	}
-	defer syscall.Close(baseFd)
+	defer func() { closeProjectDirHandles(handles) }()
 
-	parent := baseFd
-	defer func() {
-		if parent != baseFd {
-			syscall.Close(parent)
+	for index, name := range segments {
+		fd, stat, err := openProjectDirAt(handles[len(handles)-1].fd, name)
+		if err == nil {
+			handles = append(handles, projectDirHandle{fd: fd, name: name, stat: stat})
+			continue
 		}
-	}()
+		if !errors.Is(err, syscall.ENOENT) {
+			return fmt.Errorf("open existing %s: %w", name, err)
+		}
+		destination := len(handles) - 1
+		return publishProjectSuffix(handles, destination, segments[index:], beforePublish)
+	}
+	// Everything already exists. The base chain still verified every component
+	// with O_NOFOLLOW, including the Base==Path case.
+	return nil
+}
 
-	for _, name := range segments {
-		fd, created, err := openProjectSegment(parent, name)
-		if err != nil {
+func publishProjectSuffix(handles []projectDirHandle, destination int, missing []string, beforePublish func(destFd int, name string) error) error {
+	staging, err := findProjectStagingParent(handles, destination)
+	if err != nil {
+		return err
+	}
+	dest := handles[destination]
+	stage, err := createProjectStage(handles[staging].fd, missing, &dest.stat)
+	if err != nil {
+		return err
+	}
+	if beforePublish != nil {
+		if err := beforePublish(dest.fd, missing[0]); err != nil {
+			stage.cleanup()
 			return err
 		}
-		if created {
-			if err := inheritProjectSegment(parent, fd); err != nil {
-				syscall.Close(fd)
-				return err
-			}
+	}
+	err = renameProjectDirNoReplace(stage.rootFd, missing[0], dest.fd, missing[0])
+	if err == nil {
+		stage.removeRoot()
+		return nil
+	}
+	stage.cleanup()
+	switch {
+	case errors.Is(err, syscall.EEXIST):
+		if err := verifyExistingProjectDir(dest.fd, missing[0]); err != nil {
+			return err
 		}
-		if parent != baseFd {
-			syscall.Close(parent)
+		return errProjectDirConflict
+	case errors.Is(err, syscall.EXDEV),
+		errors.Is(err, syscall.ENOSYS),
+		errors.Is(err, syscall.EINVAL),
+		errors.Is(err, syscall.EOPNOTSUPP):
+		// Never fall back to a regular rename: without RENAME_NOREPLACE the
+		// publication could replace an unverified existing name.
+		return fmt.Errorf("atomic no-replace publish is unsupported or crosses filesystems: %w", err)
+	default:
+		return fmt.Errorf("publish project directory: %w", err)
+	}
+}
+
+// findProjectStagingParent picks the nearest ancestor either owned by root or
+// by the loop's effective uid with a private/sticky mode, on the same
+// filesystem as the publication parent. In production the loop runs as root,
+// so this is a root/private same-mount staging parent.
+func findProjectStagingParent(handles []projectDirHandle, destination int) (int, error) {
+	dev := handles[destination].stat.Dev
+	euid := os.Geteuid()
+	for i := destination; i >= 0; i-- {
+		if handles[i].stat.Dev != dev {
+			continue
 		}
-		parent = fd
+		if projectDirStagingParentSafe(&handles[i].stat, euid) {
+			return i, nil
+		}
+	}
+	return -1, errors.New("no root/private trusted staging directory on the same filesystem")
+}
+
+func projectDirStagingParentSafe(stat *syscall.Stat_t, euid int) bool {
+	trustedOwner := int(stat.Uid) == 0 || int(stat.Uid) == euid
+	return trustedOwner && (stat.Mode&0o022 == 0 || stat.Mode&syscall.S_ISVTX != 0)
+}
+
+// ValidateDockerReopenSources checks the bind sources Docker will reopen by
+// name at container start. Only sources affected by the placeholder expansion
+// are passed in. Every component must be a real directory and every parent
+// edge must prevent ordinary non-root writers from replacing the next name:
+// the parent is root-owned (or the loop's euid) and not group/other writable,
+// or a root-owned sticky parent with a trusted child. The source leaf itself
+// may be runner-owned when its parent protects the name.
+func ValidateDockerReopenSources(sources []string) error {
+	euid := os.Geteuid()
+	for _, source := range sources {
+		if err := validateDockerReopenSource(source, euid); err != nil {
+			return fmt.Errorf("validate docker volume source %s: %w", source, err)
+		}
 	}
 	return nil
+}
+
+func validateDockerReopenSource(source string, euid int) error {
+	if !path.IsAbs(source) || path.Clean(source) != source {
+		return fmt.Errorf("source path must be an absolute clean path")
+	}
+	handles, err := openAbsoluteDirectoryChain(source)
+	if err != nil {
+		return err
+	}
+	defer func() { closeProjectDirHandles(handles) }()
+	for i := 1; i < len(handles); i++ {
+		if !dockerVolumeEdgeSafe(&handles[i-1].stat, &handles[i].stat, euid) {
+			return fmt.Errorf("directory %q is not protected from non-root replacement; parent %q must be root-owned and not group/other writable, or a root-owned sticky parent with a trusted child", handles[i].name, handles[i-1].name)
+		}
+	}
+	return nil
+}
+
+func dockerVolumeEdgeSafe(parent, child *syscall.Stat_t, euid int) bool {
+	trustedOwner := int(parent.Uid) == 0 || int(parent.Uid) == euid
+	if trustedOwner && parent.Mode&0o022 == 0 {
+		return true
+	}
+	if int(parent.Uid) == 0 && parent.Mode&syscall.S_ISVTX != 0 {
+		return int(child.Uid) == 0 || int(child.Uid) == euid
+	}
+	return false
+}
+
+func openAbsoluteDirectoryChain(value string) ([]projectDirHandle, error) {
+	if !path.IsAbs(value) || path.Clean(value) != value {
+		return nil, fmt.Errorf("path %q must be an absolute clean path", value)
+	}
+	fd, stat, err := openProjectDir("/")
+	if err != nil {
+		return nil, fmt.Errorf("open /: %w", err)
+	}
+	handles := []projectDirHandle{{fd: fd, name: "/", stat: stat}}
+	for _, name := range strings.Split(strings.TrimPrefix(value, "/"), "/") {
+		if name == "" {
+			continue
+		}
+		child, childStat, err := openProjectDirAt(handles[len(handles)-1].fd, name)
+		if err != nil {
+			closeProjectDirHandles(handles)
+			return nil, fmt.Errorf("component %q: %w", name, err)
+		}
+		handles = append(handles, projectDirHandle{fd: child, name: name, stat: childStat})
+	}
+	return handles, nil
+}
+
+func openProjectDir(name string) (int, syscall.Stat_t, error) {
+	fd, err := syscall.Open(name, projectDirOpenFlags, 0)
+	if err != nil {
+		return -1, syscall.Stat_t{}, err
+	}
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil {
+		syscall.Close(fd)
+		return -1, syscall.Stat_t{}, err
+	}
+	return fd, stat, nil
+}
+
+func openProjectDirAt(dirfd int, name string) (int, syscall.Stat_t, error) {
+	fd, err := syscall.Openat(dirfd, name, projectDirOpenFlags, 0)
+	if err != nil {
+		return -1, syscall.Stat_t{}, err
+	}
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil {
+		syscall.Close(fd)
+		return -1, syscall.Stat_t{}, err
+	}
+	return fd, stat, nil
+}
+
+func closeProjectDirHandles(handles []projectDirHandle) {
+	for _, handle := range handles {
+		if handle.fd >= 0 {
+			syscall.Close(handle.fd)
+		}
+	}
 }
 
 func relativeProjectSegments(base, target string) ([]string, error) {
@@ -102,36 +304,177 @@ func relativeProjectSegments(base, target string) ([]string, error) {
 	return segments, nil
 }
 
-func openProjectSegment(parent int, name string) (int, bool, error) {
-	fd, err := syscall.Openat(parent, name, projectDirOpenFlags, 0)
-	if err == nil {
-		return fd, false, nil
-	}
-	if !errors.Is(err, syscall.ENOENT) {
-		return -1, false, fmt.Errorf("open %s: %w", name, err)
-	}
-	mkErr := syscall.Mkdirat(parent, name, 0o700)
-	if mkErr != nil && !errors.Is(mkErr, syscall.EEXIST) {
-		return -1, false, fmt.Errorf("create %s: %w", name, mkErr)
-	}
-	created := mkErr == nil
-	fd, err = syscall.Openat(parent, name, projectDirOpenFlags, 0)
+func createProjectStage(parentFd int, names []string, metadata *syscall.Stat_t) (*projectStage, error) {
+	stageName, rootFd, err := createProjectStageRoot(parentFd)
 	if err != nil {
-		return -1, false, fmt.Errorf("open %s after create: %w", name, err)
+		return nil, err
 	}
-	return fd, created, nil
+	stage := &projectStage{parentFd: parentFd, name: stageName, rootFd: rootFd, names: names}
+	current := rootFd
+	fail := func(err error) (*projectStage, error) {
+		if current != rootFd {
+			syscall.Close(current)
+		}
+		stage.cleanup()
+		return nil, err
+	}
+	for _, name := range names {
+		if err := syscall.Mkdirat(current, name, projectDirStageMode); err != nil {
+			return fail(fmt.Errorf("stage %s: %w", name, err))
+		}
+		stage.built++
+		child, _, err := openProjectDirAt(current, name)
+		if err != nil {
+			return fail(fmt.Errorf("open staged %s: %w", name, err))
+		}
+		if err := initializeProjectDir(child, metadata); err != nil {
+			syscall.Close(child)
+			return fail(fmt.Errorf("initialize staged %s: %w", name, err))
+		}
+		if current != rootFd {
+			syscall.Close(current)
+		}
+		current = child
+	}
+	if current != rootFd {
+		syscall.Close(current)
+	}
+	return stage, nil
 }
 
-func inheritProjectSegment(parent, child int) error {
-	var parentStat syscall.Stat_t
-	if err := syscall.Fstat(parent, &parentStat); err != nil {
-		return fmt.Errorf("stat parent directory: %w", err)
+func createProjectStageRoot(parentFd int) (string, int, error) {
+	for attempt := 0; attempt < projectDirMaxStageNames; attempt++ {
+		name := ".gha-runner-tui-stage-" + strconv.Itoa(os.Getpid()) + "-" +
+			strconv.FormatUint(projectDirStageCounter.Add(1), 10) + "-" +
+			strconv.FormatUint(uint64(rand.Uint32()), 10)
+		err := syscall.Mkdirat(parentFd, name, projectDirStageMode)
+		if errors.Is(err, syscall.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return "", -1, fmt.Errorf("create private staging directory: %w", err)
+		}
+		fd, stat, err := openProjectDirAt(parentFd, name)
+		if err != nil {
+			_ = removeProjectDirAt(parentFd, name)
+			return "", -1, fmt.Errorf("open private staging directory: %w", err)
+		}
+		if int(stat.Uid) != os.Geteuid() || stat.Mode&0o077 != 0 {
+			syscall.Close(fd)
+			_ = removeProjectDirAt(parentFd, name)
+			return "", -1, errors.New("private staging directory ownership or mode changed")
+		}
+		return name, fd, nil
 	}
-	if err := syscall.Fchown(child, int(parentStat.Uid), int(parentStat.Gid)); err != nil {
+	return "", -1, errors.New("could not reserve a private staging directory name")
+}
+
+func initializeProjectDir(fd int, parent *syscall.Stat_t) error {
+	if err := syscall.Fchown(fd, int(parent.Uid), int(parent.Gid)); err != nil {
 		return fmt.Errorf("chown new directory: %w", err)
 	}
-	if err := syscall.Fchmod(child, uint32(parentStat.Mode)&0o777); err != nil {
+	if err := syscall.Fchmod(fd, uint32(parent.Mode)&0o777); err != nil {
 		return fmt.Errorf("chmod new directory: %w", err)
 	}
 	return nil
+}
+
+func verifyExistingProjectDir(parentFd int, name string) error {
+	fd, _, err := openProjectDirAt(parentFd, name)
+	if err != nil {
+		return fmt.Errorf("reopen existing %s: %w", name, err)
+	}
+	syscall.Close(fd)
+	return nil
+}
+
+func (s *projectStage) cleanup() {
+	if s.rootFd < 0 {
+		return
+	}
+	for depth := s.built - 1; depth >= 0; depth-- {
+		fds, err := openProjectStagePrefix(s.rootFd, s.names, depth)
+		if err != nil {
+			continue
+		}
+		parentFd := s.rootFd
+		if len(fds) > 0 {
+			parentFd = fds[len(fds)-1]
+		}
+		_ = removeProjectDirAt(parentFd, s.names[depth])
+		for _, fd := range fds {
+			syscall.Close(fd)
+		}
+	}
+	_ = removeProjectDirAt(s.parentFd, s.name)
+	syscall.Close(s.rootFd)
+	s.rootFd = -1
+}
+
+func (s *projectStage) removeRoot() {
+	if s.rootFd < 0 {
+		return
+	}
+	syscall.Close(s.rootFd)
+	s.rootFd = -1
+	_ = removeProjectDirAt(s.parentFd, s.name)
+}
+
+// openProjectStagePrefix opens the first depth staged directory names below
+// root and returns the opened child fds (the deepest last).
+func openProjectStagePrefix(root int, names []string, depth int) ([]int, error) {
+	fds := make([]int, 0, depth)
+	parent := root
+	for i := 0; i < depth; i++ {
+		child, _, err := openProjectDirAt(parent, names[i])
+		if err != nil {
+			for _, fd := range fds {
+				syscall.Close(fd)
+			}
+			return nil, err
+		}
+		fds = append(fds, child)
+		parent = child
+	}
+	return fds, nil
+}
+
+func removeProjectDirAt(dirfd int, name string) error {
+	ptr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall6(syscall.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(ptr)), uintptr(projectDirRemoveDir), 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func renameProjectDirNoReplace(oldDirFd int, oldName string, newDirFd int, newName string) error {
+	if !projectDirRenameSupported {
+		return syscall.ENOSYS
+	}
+	oldPtr, err := syscall.BytePtrFromString(oldName)
+	if err != nil {
+		return err
+	}
+	newPtr, err := syscall.BytePtrFromString(newName)
+	if err != nil {
+		return err
+	}
+	for {
+		_, _, errno := syscall.Syscall6(projectDirRenameTrap,
+			uintptr(oldDirFd), uintptr(unsafe.Pointer(oldPtr)),
+			uintptr(newDirFd), uintptr(unsafe.Pointer(newPtr)),
+			uintptr(projectDirRenameFlags), 0)
+		switch errno {
+		case 0:
+			return nil
+		case syscall.EINTR:
+			continue
+		default:
+			return errno
+		}
+	}
 }

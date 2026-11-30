@@ -4,11 +4,15 @@ package loop
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"gha-runner-tui/internal/state"
 )
 
 func TestCycleExpandsRepoPlaceholderAndPreparesDirectories(t *testing.T) {
@@ -69,5 +73,69 @@ func TestCycleExpandsRepoPlaceholderAndPreparesDirectories(t *testing.T) {
 	}
 	if s.restartCount != 1 || f.posts.Load() != 1 {
 		t.Fatalf("attempts=%d registrations=%d", s.restartCount, f.posts.Load())
+	}
+}
+
+func TestRunRejectsUnsafeDockerSourceBeforeRegistration(t *testing.T) {
+	f := &cycleHTTP{jobs: true}
+	srv := cycleServer(t, f)
+	defer srv.Close()
+	p := loopProfile(t)
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	p.Docker.Env = map[string]string{"TMPDIR": "/home/runner/ci/tmp/{repo}"}
+	p.Docker.Volumes = []string{filepath.Join(shared, "{repo}") + ":/home/runner/ci"}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+
+	paths := writeRepoPlaceholderProfile(t, p)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runs := 0
+	s := cycleSupervisor(t, srv, loopRunnerFunc(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[2] {
+		case "ps":
+			return nil, nil
+		case "run":
+			runs++
+			t.Error("must not call RunDetached for an unsafe docker source")
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected docker command: %v", args)
+		}
+	}))
+	s.ProfilePath = paths
+	s.HostPolicyPath = filepath.Join(t.TempDir(), "host-policy.json")
+	s.TryLock = func() (func() error, bool, error) { return func() error { return nil }, true, nil }
+
+	var lastError string
+	s.Sleep = func(_ context.Context, _ time.Duration) error {
+		got, err := state.LoadLoopState(p.Loop.StateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.LastError != nil {
+			lastError = *got.LastError
+		}
+		cancel()
+		return context.Canceled
+	}
+	if err := s.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	wantSource := filepath.Join(shared, "app")
+	if !strings.Contains(lastError, "validate docker volume source") || !strings.Contains(lastError, wantSource) {
+		t.Fatalf("last_error = %q, want unsafe source rejection for %s", lastError, wantSource)
+	}
+	if runs != 0 || f.posts.Load() != 0 || s.restartCount != 0 {
+		t.Fatalf("runs=%d registrations=%d attempts=%d", runs, f.posts.Load(), s.restartCount)
 	}
 }

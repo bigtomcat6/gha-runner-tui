@@ -32,12 +32,25 @@ type RepoExpansion struct {
 	Volumes     []string
 	Workdir     string
 	Directories []ProjectDirectory
+	// DockerSources are the actual docker -v host sources affected by this
+	// expansion: expanded host placeholders and fixed mounts that cover a
+	// requested placeholder directory. They are kept separate from Directories
+	// because Docker reopens only these sources, while directories may be
+	// deduplicated or nested below a fixed source.
+	DockerSources []string
 }
 
 type volumeMount struct {
 	host         string
 	container    string
 	hostOriginal string
+	anonymous    bool
+}
+
+type dockerVolumeParts struct {
+	host      string
+	container string
+	anonymous bool
 }
 
 // UsesRepoPlaceholder reports whether any supported field carries RepoPlaceholder.
@@ -103,41 +116,66 @@ func (p Profile) expandRepoPlaceholder(repo string) (RepoExpansion, error) {
 		seen[target] = true
 		directories = append(directories, ProjectDirectory{Base: base, Path: target})
 	}
+	sources := make([]string, 0)
+	seenSource := make(map[string]bool)
+	addDockerSource := func(source string) {
+		if source == "" || seenSource[source] {
+			return
+		}
+		seenSource[source] = true
+		sources = append(sources, source)
+	}
 
 	// Volumes are expanded first: their expanded host and container parts are
 	// the mapping used for directory-shaped env and workdir values.
 	for i, raw := range p.Docker.Volumes {
 		expanded := replace(raw)
 		expansion.Volumes = append(expansion.Volumes, expanded)
-		hostOriginal, containerOriginal, ok := splitVolumeParts(raw)
-		if !ok {
+		field := fmt.Sprintf("docker.volumes[%d]", i)
+		parsed, err := parseDockerVolume(raw)
+		if err != nil {
+			return RepoExpansion{}, fmt.Errorf("%s: %w", field, err)
+		}
+		host := replace(parsed.host)
+		container := replace(parsed.container)
+		mount := volumeMount{
+			host: host,
+			// Docker normalizes container destinations, so match against the
+			// same path Docker will mount. Host-side paths are never normalized.
+			container:    path.Clean(container),
+			hostOriginal: parsed.host,
+			anonymous:    parsed.anonymous,
+		}
+		if parsed.anonymous {
+			// A destination-only volume is anonymous: Docker creates it at the
+			// container path. It still shadows less specific mounts, so keep it
+			// for longest-prefix matching, but it has no host directory to create.
+			if strings.Contains(parsed.container, RepoPlaceholder) {
+				if err := validateCleanPathOnly(container, field+" container path"); err != nil {
+					return RepoExpansion{}, err
+				}
+			}
+			mounts = append(mounts, mount)
 			continue
 		}
-		host := replace(hostOriginal)
-		container := replace(containerOriginal)
-		field := fmt.Sprintf("docker.volumes[%d]", i)
-		mount := volumeMount{
-			host:         host,
-			container:    container,
-			hostOriginal: hostOriginal,
-		}
-		if strings.Contains(hostOriginal, RepoPlaceholder) {
+		if strings.Contains(parsed.host, RepoPlaceholder) {
 			if !path.IsAbs(host) {
 				return RepoExpansion{}, fmt.Errorf("%s host path %q must be absolute after %s substitution", field, host, RepoPlaceholder)
 			}
 			if err := validateCleanPath(host, field+" host path"); err != nil {
 				return RepoExpansion{}, err
 			}
-			base := fixedPrefixBeforePlaceholder(hostOriginal)
+			base := fixedPrefixBeforePlaceholder(parsed.host)
 			if base == "" || base == "/" {
-				return RepoExpansion{}, fmt.Errorf("%s host path %q must have at least one fixed path segment before %s", field, hostOriginal, RepoPlaceholder)
+				return RepoExpansion{}, fmt.Errorf("%s host path %q must have at least one fixed path segment before %s", field, parsed.host, RepoPlaceholder)
 			}
 			if err := validateCleanPath(base, field+" fixed host prefix"); err != nil {
 				return RepoExpansion{}, err
 			}
 			addDirectory(base, host)
+			addDockerSource(host)
 		}
-		if strings.Contains(containerOriginal, RepoPlaceholder) {
+		if strings.Contains(parsed.container, RepoPlaceholder) {
 			if err := validateCleanPathOnly(container, field+" container path"); err != nil {
 				return RepoExpansion{}, err
 			}
@@ -160,34 +198,72 @@ func (p Profile) expandRepoPlaceholder(repo string) (RepoExpansion, error) {
 		}
 		field := "docker.env." + key
 		if isDirectoryValue(expansion.Env[key]) {
-			dir, err := mapProjectDirectory(expansion.Env[key], field, mounts)
+			dir, source, err := mapProjectDirectory(expansion.Env[key], field, mounts)
 			if err != nil {
 				return RepoExpansion{}, err
 			}
 			addDirectory(dir.Base, dir.Path)
+			addDockerSource(source)
 		}
 	}
 
 	if strings.Contains(p.Runner.Workdir, RepoPlaceholder) && isDirectoryValue(expansion.Workdir) {
-		dir, err := mapProjectDirectory(expansion.Workdir, "runner.workdir", mounts)
+		dir, source, err := mapProjectDirectory(expansion.Workdir, "runner.workdir", mounts)
 		if err != nil {
 			return RepoExpansion{}, err
 		}
 		addDirectory(dir.Base, dir.Path)
+		addDockerSource(source)
 	}
 
 	expansion.Directories = directories
+	expansion.DockerSources = sources
 	return expansion, nil
 }
 
-// splitVolumeParts mirrors splitVolumeMount, keeping the optional third field
-// (for example "ro") available to the expansion.
-func splitVolumeParts(value string) (host, container string, ok bool) {
-	parts := strings.SplitN(value, ":", 3)
-	if len(parts) < 2 {
-		return "", "", false
+// parseDockerVolume validates the docker -v forms the loop understands:
+// container, host:container, host:container:options. It mirrors Docker's
+// Linux parsing: more than two field separators, empty fields, or an empty
+// option list are invalid. Host may be a named volume; only a directory
+// mapping that actually needs a host path requires it to be absolute.
+func parseDockerVolume(value string) (dockerVolumeParts, error) {
+	parts := strings.Split(value, ":")
+	switch len(parts) {
+	case 1:
+		container := parts[0]
+		if container == "" {
+			return dockerVolumeParts{}, fmt.Errorf("volume %q has an empty container path", value)
+		}
+		// Docker accepts a relative destination only for this anonymous-volume
+		// form; bind and named-volume destinations must be absolute below.
+		return dockerVolumeParts{container: container, anonymous: true}, nil
+	case 2, 3:
+		host := parts[0]
+		container := parts[1]
+		if host == "" {
+			return dockerVolumeParts{}, fmt.Errorf("volume %q has an empty host or volume name", value)
+		}
+		if container == "" {
+			return dockerVolumeParts{}, fmt.Errorf("volume %q has an empty container path", value)
+		}
+		if !path.IsAbs(container) {
+			return dockerVolumeParts{}, fmt.Errorf("volume %q has a relative container path; docker requires an absolute path", value)
+		}
+		if len(parts) == 3 {
+			options := parts[2]
+			if options == "" {
+				return dockerVolumeParts{}, fmt.Errorf("volume %q has an empty option list", value)
+			}
+			for _, option := range strings.Split(options, ",") {
+				if option == "" {
+					return dockerVolumeParts{}, fmt.Errorf("volume %q has an empty option", value)
+				}
+			}
+		}
+		return dockerVolumeParts{host: host, container: container}, nil
+	default:
+		return dockerVolumeParts{}, fmt.Errorf("volume %q is not a valid -v form; expected container or host:container[:options]", value)
 	}
-	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), true
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
@@ -279,9 +355,9 @@ func fixedPrefixBeforePlaceholder(value string) string {
 	return prefix
 }
 
-func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDirectory, error) {
+func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDirectory, string, error) {
 	if err := validateCleanPath(value, field); err != nil {
-		return ProjectDirectory{}, err
+		return ProjectDirectory{}, "", err
 	}
 	var best *volumeMount
 	bestLen := -1
@@ -301,10 +377,16 @@ func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDire
 		}
 	}
 	if best == nil {
-		return ProjectDirectory{}, fmt.Errorf("%s %q is not under any docker.volumes bind mount; the loop cannot create its host directory", field, value)
+		return ProjectDirectory{}, "", fmt.Errorf("%s %q is not under any docker.volumes bind mount; the loop cannot create its host directory", field, value)
 	}
-	if !path.IsAbs(best.host) {
-		return ProjectDirectory{}, fmt.Errorf("%s %q maps through docker volume host path %q, which is not absolute", field, value, best.host)
+	if best.anonymous || best.host == "" || !path.IsAbs(best.host) {
+		return ProjectDirectory{}, "", fmt.Errorf("%s %q maps through docker volume host path %q, which does not have an absolute host source; the loop cannot create its host directory", field, value, best.host)
+	}
+	// Validate the fixed host path as authored, without path.Join or path.Clean
+	// normalization, so a host like "/srv//cache" or "/srv/../cache" cannot be
+	// silently normalized into a different mapping.
+	if err := validateCleanPath(best.host, field+" volume host path"); err != nil {
+		return ProjectDirectory{}, "", err
 	}
 	prefix := best.container
 	if prefix != "/" {
@@ -312,9 +394,16 @@ func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDire
 	}
 	relative := strings.TrimPrefix(value, prefix)
 	relative = strings.TrimPrefix(relative, "/")
-	hostPath := path.Join(best.host, relative)
+	hostPath := best.host
+	if relative != "" {
+		if hostPath == "/" {
+			hostPath += relative
+		} else {
+			hostPath += "/" + relative
+		}
+	}
 	if err := validateCleanPath(hostPath, field+" host path"); err != nil {
-		return ProjectDirectory{}, err
+		return ProjectDirectory{}, "", err
 	}
 	base := best.hostOriginal
 	if strings.Contains(base, RepoPlaceholder) {
@@ -322,5 +411,11 @@ func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDire
 		// the backing volume is created by its own prepared directory.
 		base = fixedPrefixBeforePlaceholder(base)
 	}
-	return ProjectDirectory{Base: base, Path: hostPath}, nil
+	if !path.IsAbs(base) {
+		return ProjectDirectory{}, "", fmt.Errorf("%s volume base %q must be absolute", field, base)
+	}
+	if err := validateCleanPath(base, field+" volume base"); err != nil {
+		return ProjectDirectory{}, "", err
+	}
+	return ProjectDirectory{Base: base, Path: hostPath}, best.host, nil
 }

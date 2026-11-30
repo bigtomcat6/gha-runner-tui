@@ -288,6 +288,13 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	if err := config.PrepareProjectDirectories(expansion.Directories); err != nil {
 		return result, err
 	}
+	// Docker reopens the affected bind sources by name at container start.
+	// Validate their ancestor edges after preparation and before a token is
+	// requested, so an unsafe source rejects the launch instead of trusting the
+	// staging success.
+	if err := config.ValidateDockerReopenSources(expansion.DockerSources); err != nil {
+		return result, err
+	}
 	result.state = state.LoopRegistering
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
