@@ -344,6 +344,11 @@ func (p Profile) Validate() error {
 	default:
 		return errors.New("managed_by must be local or fleet")
 	}
+	if p.UsesRepoPlaceholder() {
+		if _, err := p.ExpandRepoPlaceholder(); err != nil {
+			return err
+		}
+	}
 
 	if target.Scope == TargetScopeOrganization {
 		switch {
