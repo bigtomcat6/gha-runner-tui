@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gha-runner-tui/internal/config"
 	"gha-runner-tui/internal/state"
@@ -997,5 +998,238 @@ func TestQueuedJobsRequestErrorReturnsNilJobs(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "fake-secret-token-value") {
 		t.Fatal("error leaked response body")
+	}
+}
+
+func TestJobRunLabelAndMatching(t *testing.T) {
+	t.Parallel()
+	baseAllowed := map[string]bool{
+		"self-hosted": true,
+		"linux":       true,
+		"x64":         true,
+	}
+	for _, tc := range []struct {
+		name         string
+		labels       []string
+		runID        int64
+		extraAllowed []string
+		allowed      bool
+		label        string
+	}{
+		{name: "untagged", labels: []string{"self-hosted", "linux"}, runID: 42, allowed: true},
+		{name: "untagged-without-run-id", labels: []string{"self-hosted", "linux"}, runID: 0, allowed: true},
+		{name: "tagged", labels: []string{"self-hosted", "linux", "run-42"}, runID: 42, allowed: true, label: "run-42"},
+		{name: "tagged-only", labels: []string{"run-42"}, runID: 42, allowed: true, label: "run-42"},
+		{name: "tagged-uppercase", labels: []string{"SELF-HOSTED", "Linux", "RUN-42"}, runID: 42, allowed: true, label: "run-42"},
+		{name: "tagged-leading-zero", labels: []string{"self-hosted", "run-0042"}, runID: 42, extraAllowed: []string{"run-0042"}},
+		{name: "tagged-mismatch", labels: []string{"self-hosted", "run-43"}, runID: 42, extraAllowed: []string{"run-43"}},
+		{name: "tagged-multiple", labels: []string{"self-hosted", "run-42", "run-43"}, runID: 42, extraAllowed: []string{"run-42", "run-43"}},
+		{name: "tagged-duplicate", labels: []string{"self-hosted", "run-42", "RUN-42"}, runID: 42, extraAllowed: []string{"run-42"}},
+		{name: "tagged-without-run-id", labels: []string{"self-hosted", "run-0"}, runID: 0, extraAllowed: []string{"run-0"}},
+		{name: "tagged-overflow", labels: []string{"self-hosted", "run-99999999999999999999"}, runID: 42, extraAllowed: []string{"run-99999999999999999999"}},
+		{name: "nonnumeric-run-label-in-profile", labels: []string{"self-hosted", "run-special"}, runID: 42, extraAllowed: []string{"run-special"}, allowed: true},
+		{name: "nonnumeric-run-label-missing-from-profile", labels: []string{"self-hosted", "run-special"}, runID: 42},
+		{name: "mixed-nonnumeric-run-label-missing-from-profile", labels: []string{"self-hosted", "run-42x"}, runID: 42},
+		{name: "bare-run-prefix-missing-from-profile", labels: []string{"self-hosted", "run-"}, runID: 42},
+		{name: "profile-explicit-matching-tag", labels: []string{"self-hosted", "run-42"}, runID: 42, extraAllowed: []string{"run-42"}, allowed: true, label: "run-42"},
+		{name: "profile-explicit-different-tag", labels: []string{"self-hosted", "run-43"}, runID: 42, extraAllowed: []string{"run-43"}},
+		{name: "profile-explicit-multiple-tags", labels: []string{"self-hosted", "run-42", "run-43"}, runID: 42, extraAllowed: []string{"run-42", "run-43"}},
+		{name: "disallowed-ordinary-label", labels: []string{"self-hosted", "linux", "run-42", "windows"}, runID: 42, label: "run-42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed := make(map[string]bool, len(baseAllowed)+len(tc.extraAllowed))
+			for label := range baseAllowed {
+				allowed[label] = true
+			}
+			for _, label := range tc.extraAllowed {
+				allowed[label] = true
+			}
+			job := Job{ID: 1, Labels: tc.labels, RunID: tc.runID}
+			if got := job.RunLabel(); got != tc.label {
+				t.Fatalf("RunLabel() = %q, want %q", got, tc.label)
+			}
+			if got := jobAllowed(job, allowed); got != tc.allowed {
+				t.Fatalf("jobAllowed() = %v, want %v", got, tc.allowed)
+			}
+		})
+	}
+}
+
+func TestQueuedJobsCarriesRunMetadataWithFallback(t *testing.T) {
+	t.Setenv("TEST_RUN_META_TOKEN", "run-meta-token")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet {
+			t.Errorf("method: %s", r.Method)
+		}
+		switch r.URL.Path {
+		case "/repos/me/app/actions/runs":
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Error("per_page")
+			}
+			switch r.URL.Query().Get("status") {
+			case "queued":
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":100,"status":"in_progress","run_started_at":"2026-11-30T09:00:00Z","created_at":"2026-11-30T08:55:00Z"}]}`)
+			case "in_progress":
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":200,"status":"queued","created_at":"2026-11-30T09:05:00+02:00"}]}`)
+			case "pending":
+				fmt.Fprint(w, `{"workflow_runs":[
+					{"id":300,"status":"pending","run_started_at":null,"created_at":"2026-11-30T07:30:00Z"},
+					{"id":400,"status":"pending","run_started_at":"0001-01-01T00:00:00Z","created_at":"2026-11-30T07:45:00Z"}]}`)
+			default:
+				t.Errorf("status: %s", r.URL.Query().Get("status"))
+				http.NotFound(w, r)
+			}
+		case "/repos/me/app/actions/runs/100/jobs":
+			if r.URL.Query().Get("filter") != "latest" {
+				t.Error("filter")
+			}
+			fmt.Fprint(w, `{"jobs":[{"id":101,"status":"queued","labels":["self-hosted","linux"]}]}`)
+		case "/repos/me/app/actions/runs/200/jobs":
+			fmt.Fprint(w, `{"jobs":[{"id":201,"status":"queued","labels":["self-hosted","linux"]}]}`)
+		case "/repos/me/app/actions/runs/300/jobs":
+			fmt.Fprint(w, `{"jobs":[{"id":301,"status":"queued","labels":["self-hosted","linux"]}]}`)
+		case "/repos/me/app/actions/runs/400/jobs":
+			fmt.Fprint(w, `{"jobs":[{"id":401,"status":"queued","labels":["self-hosted","linux"]}]}`)
+		default:
+			t.Errorf("path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "TEST_RUN_META_TOKEN", "", nil, srv.Client())
+	got, err := c.QueuedJobs(context.Background(), []Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("jobs=%v", got)
+	}
+	want := map[int64]struct {
+		status string
+		start  string
+	}{
+		101: {"in_progress", "2026-11-30T09:00:00Z"},
+		201: {"queued", "2026-11-30T07:05:00Z"},
+		301: {"pending", "2026-11-30T07:30:00Z"},
+		401: {"pending", "2026-11-30T07:45:00Z"},
+	}
+	for _, job := range got {
+		w, ok := want[job.ID]
+		if !ok {
+			t.Fatalf("unexpected job: %+v", job)
+		}
+		delete(want, job.ID)
+		if job.RunID == 0 || job.RunStatus != w.status || job.Repository != (Repository{Owner: "me", Name: "app"}) {
+			t.Fatalf("job=%+v", job)
+		}
+		parsed, err := time.Parse(time.RFC3339, w.start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !job.RunStartedAt.Equal(parsed) {
+			t.Fatalf("job %d RunStartedAt=%v want %v", job.ID, job.RunStartedAt, parsed)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing jobs: %v", want)
+	}
+	if requests.Load() != 7 {
+		t.Fatalf("requests=%d want 7 (3 run scans + 4 job scans, no new API calls)", requests.Load())
+	}
+}
+
+func TestQueuedJobsWithSnapshotReportsOnlyExplicitNonQueuedJobs(t *testing.T) {
+	t.Setenv("TEST_RAW_IDS_TOKEN", "raw-ids-token")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.URL.Path {
+		case "/repos/me/app/actions/runs":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":10,"status":"queued"}]}`)
+		case "/repos/me/app/actions/runs/10/jobs":
+			fmt.Fprint(w, `{"total_count":200,"jobs":[
+				{"id":1,"status":"queued","labels":["self-hosted","linux","run-10"]},
+				{"id":2,"status":"queued","labels":["self-hosted","windows"]},
+				{"id":3,"status":"queued","labels":[]},
+				{"id":4,"status":"in_progress","labels":["self-hosted","windows"]},
+				{"id":5,"status":"pending"},
+				{"id":6}]}`)
+		case "/repos/me/tool/actions/runs":
+			fmt.Fprint(w, `{"workflow_runs":[{"id":20,"status":"queued"}]}`)
+		case "/repos/me/tool/actions/runs/20/jobs":
+			fmt.Fprint(w, `{"jobs":[
+				{"id":11,"status":"queued","labels":["self-hosted","linux"]},
+				{"id":12,"status":"queued","labels":["self-hosted","linux","run-99"]},
+				{"id":13,"status":"completed","labels":[]}]}`)
+		default:
+			t.Errorf("path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "TEST_RAW_IDS_TOKEN", "", nil, srv.Client())
+	repos := []Repository{{Owner: "me", Name: "app"}, {Owner: "me", Name: "tool"}}
+	got, evidence, err := c.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != 1 || got[0].Repository.Name != "app" || got[1].ID != 11 || got[1].Repository.Name != "tool" {
+		t.Fatalf("candidates=%+v", got)
+	}
+	if len(evidence) != 2 ||
+		evidence[0].Repo != repos[0] || evidence[0].ScanStart.IsZero() || len(evidence[0].NonQueuedJobsByRun) != 1 ||
+		len(evidence[0].NonQueuedJobsByRun[10]) != 1 || !evidence[0].NonQueuedJobsByRun[10][4] ||
+		evidence[1].Repo != repos[1] || evidence[1].ScanStart.IsZero() || len(evidence[1].NonQueuedJobsByRun) != 1 ||
+		len(evidence[1].NonQueuedJobsByRun[20]) != 1 || !evidence[1].NonQueuedJobsByRun[20][13] {
+		t.Fatalf("evidence=%+v", evidence)
+	}
+	if got[0].RunID != 10 || got[1].RunID != 20 {
+		t.Fatalf("run ids=%d,%d", got[0].RunID, got[1].RunID)
+	}
+	if requests.Load() != 8 {
+		t.Fatalf("requests=%d want 8 (each repo: runs x3 + jobs x1)", requests.Load())
+	}
+	// QueuedJobs keeps its signature and delegates to the same scan.
+	viaWrapper, err := c.QueuedJobs(context.Background(), repos, []string{"linux"})
+	if err != nil || len(viaWrapper) != 2 {
+		t.Fatalf("wrapper jobs=%v err=%v", viaWrapper, err)
+	}
+}
+
+func TestQueuedJobsWithSnapshotScanErrorReturnsNilOutputs(t *testing.T) {
+	t.Setenv("TEST_SNAPSHOT_ERR_TOKEN", "snapshot-err-token")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path == "/repos/me/app/actions/runs" {
+			fmt.Fprint(w, `{"workflow_runs":[{"id":1,"status":"queued"}]}`)
+			return
+		}
+		if r.URL.Path == "/repos/me/app/actions/runs/1/jobs" {
+			fmt.Fprint(w, `{"jobs":[{"id":1,"status":"queued","labels":["self-hosted","linux"]}]}`)
+			return
+		}
+		http.Error(w, `{"message":"boom"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "TEST_SNAPSHOT_ERR_TOKEN", "", nil, srv.Client())
+	got, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
+		[]Repository{{Owner: "me", Name: "app"}, {Owner: "me", Name: "tool"}}, []string{"linux"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if got != nil || evidence != nil {
+		t.Fatalf("got=%v evidence=%v, want nil outputs on scan error", got, evidence)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("err=%v", err)
+	}
+	if requests.Load() != 5 {
+		t.Fatalf("requests=%d want 5 (app: runs x3 + jobs x1, then tool runs fails)", requests.Load())
 	}
 }

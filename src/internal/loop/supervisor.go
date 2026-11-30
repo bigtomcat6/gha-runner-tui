@@ -26,6 +26,9 @@ type Supervisor struct {
 	HostPolicyPath string // Optional override of the shared host capacity policy path.
 	// ReclaimStampPath overrides the host-wide Docker cache reclaim stamp.
 	ReclaimStampPath string
+	// RunClaimsDir overrides the host-wide per-job claim directory. Empty uses
+	// DefaultRunClaimsDir; tests inject a temp dir so they never touch /run.
+	RunClaimsDir string
 	// FreeBytes is injectable for tests; nil uses statfs.
 	FreeBytes func(path string) (uint64, error)
 	Docker    dockerpkg.Client
@@ -203,7 +206,7 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		repos = append(repos, gh.Repository{Owner: owner, Name: repo})
 	}
 	queryCtx, cancelQuery := context.WithTimeout(ctx, waitSubcallTimeout)
-	jobs, err := s.GitHub.QueuedJobs(queryCtx, repos, p.Runner.Labels)
+	jobs, scanEvidence, err := s.GitHub.QueuedJobsWithSnapshot(queryCtx, repos, p.Runner.Labels)
 	cancelQuery()
 	if err != nil {
 		s.delayedJobs = nil
@@ -214,14 +217,18 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 			delete(s.skippedJobs, id)
 		}
 	}
-	candidates := make([]int64, 0, len(jobs))
+	// Runs that already started must finish first: in-progress runs, then the
+	// earliest run start, then the smallest job ID. This order also decides
+	// which job is claimed first, so it is fixed before any selection.
+	sortRunCandidates(jobs)
+	candidates := make([]gh.Job, 0, len(jobs))
 	for _, job := range jobs {
 		if _, skipped := s.skippedJobs[job.ID]; !skipped {
-			candidates = append(candidates, job.ID)
+			candidates = append(candidates, job)
 		}
 	}
 	hadCandidates := len(candidates) != 0
-	candidates = s.admissionCandidates(candidates, policy)
+	candidates = s.admissionCandidatesInOrder(candidates, policy)
 	if len(candidates) == 0 {
 		if hadCandidates {
 			result.state = state.LoopWaitingDelay
@@ -278,6 +285,32 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		result.state = next
 		return result, checkErr
 	}
+	// Host-locked claim section: reservations are the only host-wide record of
+	// which jobs already have a runner starting here. Read and prune them under
+	// the same lock that protects a launch, then pick the first free candidate.
+	// An unreadable claim directory blocks tagged launches (fail closed) but
+	// still allows the first eligible untagged job, which needs no claim at all,
+	// so ordinary jobs keep running when the claim store is broken.
+	claims, pruneErr := s.pruneRunClaims(scanEvidence)
+	var (
+		selected gh.Job
+		ok       bool
+	)
+	if pruneErr != nil {
+		selected, ok = selectUntaggedCandidate(candidates)
+		if !ok {
+			return result, pruneErr
+		}
+	} else {
+		selected, ok = selectRunCandidate(candidates, claims)
+		if !ok {
+			// Another loop on this host is already starting every candidate of
+			// this round; a surplus idle runner would only duplicate that work.
+			result.state = state.LoopWaitingHost
+			return result, nil
+		}
+	}
+	runLabel := selected.RunLabel()
 	result.state = state.LoopRegistering
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
@@ -310,7 +343,7 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	}
 	spec := dockerpkg.RunSpec{
 		Name: result.containerName, Image: p.Docker.Image, CPUs: p.Docker.CPUs, Memory: p.Docker.Memory,
-		Volumes: p.Docker.Volumes, Env: runnerEnv(p, result.runnerName, registrationToken),
+		Volumes: p.Docker.Volumes, Env: runnerEnvForRun(p, result.runnerName, registrationToken, runLabel),
 		Labels: map[string]string{"io.gha-runner-tui.managed": "true", "io.gha-runner-tui.profile": p.Name, "io.gha-runner-tui.runner": result.runnerName},
 	}
 	if p.Docker.DiskReserveBytes > 0 {
@@ -320,6 +353,17 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	if ctx.Err() != nil {
 		cancelRun()
 		return result, ctx.Err()
+	}
+	// Reserve the job after every precheck and immediately before the launch,
+	// while the host lock is still held, so the record names the container that
+	// will consume it. A failed reservation must not launch a runner that
+	// another loop could start for the same job.
+	if runLabel != "" {
+		if claimErr := s.reserveRunClaim(selected, result.containerName, p, settings.watch); claimErr != nil {
+			cancelRun()
+			return result, claimErr
+		}
+		s.runTargetDiagnostic(selected)
 	}
 	s.restartCount++
 	s.delayedJobs = nil
@@ -334,6 +378,13 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		// under this lock and Task 4 retries inspect; only NotFound releases it.
 		details, inspectErr := s.inspectContainer(ctx, c.Name, ctx.Err() != nil)
 		if errors.Is(inspectErr, dockerpkg.ErrContainerNotFound) {
+			// The launch definitively created no container, so this exact
+			// reservation is stale and must not block another loop for the full
+			// TTL. Remove it while the host lock is still held. An ambiguous
+			// inspect outcome keeps the claim: the container may exist.
+			if runLabel != "" {
+				s.removeRunClaim(selected.ID)
+			}
 			// Cancellation skips Run's cycle publication, and empty stop adoption
 			// writes nothing. Persist this actual attempt before the early return.
 			if writeErr := s.writeStartAttempt(p, result); writeErr != nil {
@@ -369,8 +420,14 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		return result, finishErr
 	}
 	if wr.idleExpired && ctx.Err() == nil {
-		for _, id := range candidates {
-			s.skippedJobs[id] = s.now().Add(30 * time.Minute)
+		// A run-scoped runner can only be handed jobs of its own run or untagged
+		// jobs; a base runner only untagged jobs. Only those compatible
+		// candidates earn the 30-minute skip, never another run's jobs. Claimed
+		// candidates stay in this list: another loop's runner has the same scope.
+		for _, job := range candidates {
+			if idleSkipCompatible(selected, job) {
+				s.skippedJobs[job.ID] = s.now().Add(30 * time.Minute)
+			}
 		}
 		s.noteWaitIssue(p, c, "idle runner removed; check runner group/labels; candidate jobs skipped for 30 minutes")
 	}
@@ -661,6 +718,14 @@ func (s *Supervisor) adoptManaged(ctx context.Context, p config.Profile, setting
 }
 
 func runnerEnv(profile config.Profile, runnerName, registrationToken string) map[string]string {
+	return runnerEnvForRun(profile, runnerName, registrationToken, "")
+}
+
+// runnerEnvForRun is runnerEnv plus one canonical run label when the launch
+// must only accept the selected run's jobs. The append copies the profile
+// labels, so other callers and later cycles are unaffected; an untagged launch
+// keeps exactly the previous environment and labels string.
+func runnerEnvForRun(profile config.Profile, runnerName, registrationToken, runLabel string) map[string]string {
 	env := make(map[string]string, len(profile.Docker.Env)+9)
 	for key, value := range profile.Docker.Env {
 		env[key] = value
@@ -680,7 +745,11 @@ func runnerEnv(profile config.Profile, runnerName, registrationToken string) map
 		env["RUNNER_REPO_URL"] = repoURL
 		env["REPO_URL"] = repoURL
 	}
-	env["RUNNER_LABELS"] = strings.Join(profile.Runner.Labels, ",")
+	labels := profile.Runner.Labels
+	if runLabel != "" {
+		labels = append(append([]string{}, labels...), runLabel)
+	}
+	env["RUNNER_LABELS"] = strings.Join(labels, ",")
 	env["RUNNER_WORKDIR"] = profile.Runner.Workdir
 	env["RUNNER_EPHEMERAL"] = fmt.Sprintf("%t", profile.Runner.Ephemeral)
 	return env

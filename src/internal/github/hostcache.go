@@ -51,9 +51,19 @@ type conditionalEntry struct {
 	Body json.RawMessage `json:"body"`
 }
 
+// queueSnapshot is the per-repository shared scan. FetchedAt drives the cache
+// TTL. Older snapshots without explicit job evidence cannot prune claims.
 type queueSnapshot struct {
 	FetchedAt time.Time `json:"fetched_at"`
-	Jobs      []Job     `json:"jobs"`
+	queueScan
+}
+
+// queueScan is one repository's fetched scan before it is cached. ScanStart is
+// recorded at the beginning of the fetch, never around a cache read.
+type queueScan struct {
+	ScanStart          time.Time                `json:"scan_start,omitempty"`
+	Jobs               []Job                    `json:"jobs"`
+	NonQueuedJobsByRun map[int64]map[int64]bool `json:"non_queued_jobs_by_run,omitempty"`
 }
 
 func newHostCache(dir string) *hostCache {
@@ -179,7 +189,7 @@ func (h *hostCache) pruneConditional(dir string) {
 // exclusive per-key lock and stores its result. Concurrent loops for the same
 // repository wait for that one fetch instead of querying GitHub themselves.
 // When the lock or snapshot files cannot be used it simply calls fetch.
-func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([]Job, error)) ([]Job, error) {
+func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() (queueScan, error)) (queueScan, error) {
 	dir, err := h.subdir("queue")
 	if err != nil {
 		return fetch()
@@ -187,7 +197,7 @@ func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([
 	unlock, err := lockFile(ctx, filepath.Join(dir, key+".lock"))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return queueScan{}, ctxErr
 		}
 		return fetch()
 	}
@@ -199,19 +209,20 @@ func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([
 		if json.Unmarshal(data, &snap) == nil {
 			age := h.now().Sub(snap.FetchedAt)
 			if age >= 0 && age < h.ttl {
-				return snap.Jobs, nil
+				return snap.queueScan, nil
 			}
 		}
 	}
 
-	jobs, err := fetch()
+	scan, err := fetch()
 	if err != nil {
-		return nil, err
+		return queueScan{}, err
 	}
-	if data, err := json.Marshal(queueSnapshot{FetchedAt: h.now(), Jobs: jobs}); err == nil {
+	now := h.now()
+	if data, err := json.Marshal(queueSnapshot{FetchedAt: now, queueScan: scan}); err == nil {
 		_ = writeFileAtomic(dir, key+".json", data)
 	}
-	return jobs, nil
+	return scan, nil
 }
 
 func (h *hostCache) invalidateQueue(key string) {

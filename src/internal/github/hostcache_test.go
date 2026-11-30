@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -297,6 +299,165 @@ func TestQueuedJobsConcurrentLoopsScanOnce(t *testing.T) {
 	}
 	if runs, jobs := qs.counts(); runs != 3 || jobs != 1 {
 		t.Fatalf("8 concurrent loops should share one scan: runs=%d jobs=%d", runs, jobs)
+	}
+}
+
+func TestQueuedJobsSnapshotCarriesRunMetadata(t *testing.T) {
+	t.Setenv("TEST_SHARED_QUEUE_META", "fake-queue-token")
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.URL.Path {
+		case "/repos/me/app/actions/runs":
+			if r.URL.Query().Get("status") == "pending" {
+				fmt.Fprint(w, `{"workflow_runs":[{"id":77,"status":"pending","run_started_at":"2026-11-30T09:00:00Z"}]}`)
+			} else {
+				fmt.Fprint(w, `{"workflow_runs":[]}`)
+			}
+		case "/repos/me/app/actions/runs/77/jobs":
+			fmt.Fprint(w, `{"jobs":[{"id":770,"status":"queued","labels":["self-hosted","linux","run-77"]}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	repos := []Repository{{Owner: "me", Name: "app"}}
+	first := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_META", dir, srv.Client())
+	first.cache.now = clock
+	second := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_META", dir, srv.Client())
+	second.cache.now = clock
+
+	got, err := first.QueuedJobs(context.Background(), repos, []string{"linux"})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("first jobs=%v err=%v", got, err)
+	}
+	if requests.Load() != 4 {
+		t.Fatalf("first scan requests=%d", requests.Load())
+	}
+
+	// Another loop reads the shared snapshot: metadata survives the JSON round-trip.
+	got, err = second.QueuedJobs(context.Background(), repos, []string{"linux"})
+	started, _ := time.Parse(time.RFC3339, "2026-11-30T09:00:00Z")
+	if err != nil || len(got) != 1 || got[0].ID != 770 || got[0].RunID != 77 ||
+		got[0].RunStatus != "pending" || !got[0].RunStartedAt.Equal(started) ||
+		got[0].Repository != (Repository{Owner: "me", Name: "app"}) || got[0].RunLabel() != "run-77" {
+		t.Fatalf("shared jobs=%v err=%v", got, err)
+	}
+	if requests.Load() != 4 {
+		t.Fatalf("shared snapshot hit GitHub again: requests=%d", requests.Load())
+	}
+}
+
+func TestQueuedJobsSnapshotPreservesClaimEvidenceAcrossCacheHit(t *testing.T) {
+	t.Setenv("TEST_SHARED_QUEUE_START", "fake-queue-token")
+	qs := &queueServer{}
+	srv := httptest.NewServer(http.HandlerFunc(qs.handler))
+	defer srv.Close()
+	dir := t.TempDir()
+	scanTime := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	now := scanTime
+	clock := func() time.Time { return now }
+
+	first := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_START", dir, srv.Client())
+	first.now = clock
+	first.cache.now = clock
+	repos := []Repository{{Owner: "me", Name: "app"}}
+	_, evidence, err := first.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "release"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].NonQueuedJobsByRun[9][3] {
+		t.Fatalf("first evidence=%+v", evidence)
+	}
+
+	// A claim is reserved after this scan but before the cached copy is read.
+	now = scanTime.Add(10 * time.Second)
+	claimReservedAt := scanTime.Add(5 * time.Second)
+	second := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_START", dir, srv.Client())
+	second.now = clock
+	second.cache.now = clock
+	_, evidence, err = second.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "ci"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].NonQueuedJobsByRun[9][3] {
+		t.Fatalf("cached evidence lost its original observation: %+v", evidence)
+	}
+	if !evidence[0].ScanStart.Before(claimReservedAt) {
+		t.Fatalf("cached scan start %v must predate the claim reservation %v", evidence[0].ScanStart, claimReservedAt)
+	}
+	if runs, jobs := qs.counts(); runs != 3 || jobs != 1 {
+		t.Fatalf("cached read must not rescan: runs=%d jobs=%d", runs, jobs)
+	}
+}
+
+func TestQueuedJobsV2SnapshotDoesNotReadV1(t *testing.T) {
+	t.Setenv("TEST_SHARED_QUEUE_V1V2", "fake-queue-token")
+	qs := &queueServer{}
+	srv := httptest.NewServer(http.HandlerFunc(qs.handler))
+	defer srv.Close()
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	c := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_V1V2", dir, srv.Client())
+	c.cache.now = func() time.Time { return now }
+	repos := []Repository{{Owner: "me", Name: "app"}}
+	labels := []string{"linux", "ci"}
+
+	token, err := c.resolveToken(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir, err := c.cache.subdir("queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Key := c.cache.key(c.baseURL, token, "queued-jobs:me/app")
+	v2Key := c.cache.key(c.baseURL, token, "queued-jobs-v2:me/app")
+	if v1Key == v2Key {
+		t.Fatal("v1 and v2 snapshot keys must differ")
+	}
+	v1 := queueSnapshot{FetchedAt: now, queueScan: queueScan{Jobs: []Job{{ID: 9, Status: "queued", Labels: []string{"self-hosted", "linux", "ci"}}}}}
+	data, err := json.Marshal(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(queueDir, v1Key+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The v2 scan must ignore the v1 snapshot even though it is fresh and would
+	// match these labels.
+	got, err := c.QueuedJobs(context.Background(), repos, labels)
+	if err != nil || len(got) != 1 || got[0].ID != 2 {
+		t.Fatalf("jobs=%v err=%v", got, err)
+	}
+	if runs, jobs := qs.counts(); runs != 3 || jobs != 1 {
+		t.Fatalf("v1 snapshot was reused: runs=%d jobs=%d", runs, jobs)
+	}
+	if _, err := os.Stat(filepath.Join(queueDir, v1Key+".json")); err != nil {
+		t.Fatalf("v1 snapshot was consumed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(queueDir, v2Key+".json")); err != nil {
+		t.Fatalf("v2 snapshot missing: %v", err)
+	}
+	stored, err := os.ReadFile(filepath.Join(queueDir, v1Key+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stored) != string(data) {
+		t.Fatal("v2 snapshot overwrote the v1 entry")
+	}
+
+	// The fresh v2 snapshot is then reused normally.
+	now = now.Add(time.Second)
+	if _, err := c.QueuedJobs(context.Background(), repos, labels); err != nil {
+		t.Fatal(err)
+	}
+	if runs, _ := qs.counts(); runs != 3 {
+		t.Fatalf("v2 snapshot not reused: runs=%d", runs)
 	}
 }
 
