@@ -2021,8 +2021,7 @@ managed_by: fleet\n";
         // This leaves one byte less than the 33-byte "content too large" transition.
         let near = sized_row(MAX_PENDING_BYTES - 32);
         let error = merge_pending(None, "s1", "abcdef123", false, vec![near], now)
-            .err()
-            .expect("admission must leave room for the blocked state");
+            .expect_err("admission must leave room for the blocked state");
         assert!(error.contains("byte limit"), "{error}");
 
         let fits = sized_row(MAX_PENDING_BYTES - 4096);
