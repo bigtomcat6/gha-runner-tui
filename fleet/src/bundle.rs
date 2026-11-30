@@ -9,6 +9,15 @@ pub const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 pub struct Bundle {
     pub text: String,
     pub profiles: Vec<String>,
+    /// Canonical per-profile documents: file stem (without `.yaml`) and the
+    /// exact bytes sent to the node, including the final newline.
+    pub entries: Vec<BundleEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleEntry {
+    pub name: String,
+    pub yaml: String,
 }
 
 /// One local expected-state directory for a host.
@@ -53,6 +62,7 @@ pub fn read_host_dir(dir: &Path) -> Result<(BundleState, Bundle), String> {
 
     let mut docs = Vec::new();
     let mut names = Vec::new();
+    let mut entries = Vec::new();
     for (file_name, path) in files {
         let bytes = fs::read(&path).map_err(|e| format!("read profile {}: {e}", path.display()))?;
         let text = String::from_utf8(bytes)
@@ -64,10 +74,15 @@ pub fn read_host_dir(dir: &Path) -> Result<(BundleState, Bundle), String> {
                 path.display()
             ));
         }
-        let mut doc = text;
-        if !doc.ends_with('\n') {
-            doc.push('\n');
-        }
+        let doc = canonical_document(&text);
+        let stem = file_name
+            .strip_suffix(".yaml")
+            .unwrap_or(&file_name)
+            .to_string();
+        entries.push(BundleEntry {
+            name: stem,
+            yaml: doc.clone(),
+        });
         docs.push(doc);
         names.push(file_name);
     }
@@ -87,8 +102,20 @@ pub fn read_host_dir(dir: &Path) -> Result<(BundleState, Bundle), String> {
         Bundle {
             text,
             profiles: names,
+            entries,
         },
     ))
+}
+
+/// The exact profile bytes used in a bundle: the file text, with one final
+/// newline if it does not already end in one. The `---` separator is not part
+/// of any document.
+pub fn canonical_document(text: &str) -> String {
+    let mut doc = text.to_string();
+    if !doc.ends_with('\n') {
+        doc.push('\n');
+    }
+    doc
 }
 
 /// The center deliberately does not parse YAML. Ownership is a single

@@ -21,11 +21,14 @@ Usage: gha-fleet <command> [options]
 Commands:
   status [--host H]... [--json] [--cached]
   plan [--host H]... [--prune]
-  apply [--host H]... [--prune] [--create-only] [--yes]
+  apply [--host H]... [--prune] [--create-only] [--defer] [--yes]
   adopt --match GLOB [--host H]... [--owner fleet|local] [--yes]
   import [--host H]... [--force]
   mode --match GLOB <0|1|2> [--delay-seconds N] [--host H]...
   start|stop|restart --match GLOB [--host H]...
+  gate HOST
+  submit HOST
+  pending [HOST | drop HOST]
   serve [--interval-seconds N]
 
 Global options:
@@ -53,6 +56,7 @@ enum Command {
     Apply {
         prune: bool,
         create_only: bool,
+        defer: bool,
         yes: bool,
     },
     Adopt {
@@ -71,6 +75,15 @@ enum Command {
     },
     Serve {
         interval_seconds: u64,
+    },
+    Gate {
+        host: String,
+    },
+    Submit {
+        host: String,
+    },
+    Pending {
+        args: Vec<String>,
     },
 }
 
@@ -99,6 +112,12 @@ pub fn run() -> i32 {
     let command = parsed.command;
     if let Command::Serve { interval_seconds } = &command {
         return serve::run(&config, *interval_seconds);
+    }
+    match &command {
+        Command::Gate { host } => return commands::gate_command(&config, host),
+        Command::Submit { host } => return commands::submit_command(&config, host),
+        Command::Pending { args } => return commands::pending_command(&config, args),
+        _ => {}
     }
     let selected = match select_hosts(&config, &parsed.hosts) {
         Ok(hosts) => hosts,
@@ -150,8 +169,15 @@ pub fn run() -> i32 {
         Command::Apply {
             prune,
             create_only,
+            defer,
             yes,
-        } => commands::apply(&ctx, &selected, prune, create_only, yes),
+        } => {
+            if defer {
+                commands::apply_deferred(&ctx, &selected, create_only, yes)
+            } else {
+                commands::apply(&ctx, &selected, prune, create_only, yes)
+            }
+        }
         Command::Adopt { glob, owner, yes } => commands::adopt(&ctx, &selected, &glob, &owner, yes),
         Command::Import { force } => commands::import(&ctx, &selected, force),
         Command::Runtime {
@@ -160,6 +186,7 @@ pub fn run() -> i32 {
             mode,
             delay_seconds,
         } => commands::runtime(&ctx, &selected, op, &glob, mode, delay_seconds),
+        Command::Gate { .. } | Command::Submit { .. } | Command::Pending { .. } => 1,
     }
 }
 
@@ -172,6 +199,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut cached = false;
     let mut prune = false;
     let mut create_only = false;
+    let mut defer = false;
     let mut yes = false;
     let mut force = false;
     let mut glob: Option<String> = None;
@@ -224,6 +252,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         if arg == "--create-only" {
             create_only = true;
+            continue;
+        }
+        if arg == "--defer" {
+            defer = true;
             continue;
         }
         if arg == "--yes" {
@@ -285,6 +317,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if create_only && command_name != "apply" {
         return Err(format!("{command_name} does not accept --create-only"));
     }
+    if defer && command_name != "apply" {
+        return Err(format!("{command_name} does not accept --defer"));
+    }
+    if defer && prune {
+        return Err("apply does not accept --defer with --prune".into());
+    }
     let dir = dir.unwrap_or_else(default_dir);
     let command = match command_name.as_str() {
         "status" => {
@@ -324,6 +362,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             if create_only && prune {
                 return Err("apply does not accept --create-only with --prune".into());
             }
+            if defer && prune {
+                return Err("apply does not accept --defer with --prune".into());
+            }
             if json
                 || cached
                 || force
@@ -332,7 +373,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 || delay_seconds.is_some()
                 || interval_seconds.is_some()
             {
-                return Err("apply accepts only --host, --prune, --create-only and --yes".into());
+                return Err(
+                    "apply accepts only --host, --prune, --create-only, --defer and --yes".into(),
+                );
             }
             if !positionals.is_empty() {
                 return Err("apply does not accept positional arguments".into());
@@ -340,6 +383,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Command::Apply {
                 prune,
                 create_only,
+                defer,
                 yes,
             }
         }
@@ -443,6 +487,55 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 mode: None,
                 delay_seconds: None,
             }
+        }
+        "gate" | "submit" => {
+            if json
+                || cached
+                || prune
+                || yes
+                || force
+                || glob.is_some()
+                || owner.is_some()
+                || delay_seconds.is_some()
+                || interval_seconds.is_some()
+                || !hosts.is_empty()
+            {
+                return Err(format!("{command_name} accepts only HOST"));
+            }
+            if positionals.len() != 1 {
+                return Err(format!("{command_name} requires exactly one host"));
+            }
+            if command_name == "gate" {
+                Command::Gate {
+                    host: positionals.remove(0),
+                }
+            } else {
+                Command::Submit {
+                    host: positionals.remove(0),
+                }
+            }
+        }
+        "pending" => {
+            if json
+                || cached
+                || prune
+                || yes
+                || force
+                || glob.is_some()
+                || owner.is_some()
+                || delay_seconds.is_some()
+                || interval_seconds.is_some()
+                || !hosts.is_empty()
+            {
+                return Err("pending accepts only [HOST | drop HOST]".into());
+            }
+            if positionals.len() > 2
+                || (positionals.len() == 2 && positionals[0] != "drop")
+                || (positionals.len() == 1 && positionals[0] == "drop")
+            {
+                return Err("pending accepts only [HOST | drop HOST]".into());
+            }
+            Command::Pending { args: positionals }
         }
         "serve" => {
             if json

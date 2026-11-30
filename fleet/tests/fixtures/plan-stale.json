@@ -9,7 +9,9 @@
       "restart_needed": true,
       "outcome": "planned",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "b-update-restart",
@@ -17,7 +19,9 @@
       "restart_needed": true,
       "outcome": "planned",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     }
   ]
 }

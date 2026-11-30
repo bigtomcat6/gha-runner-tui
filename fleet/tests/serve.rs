@@ -22,6 +22,8 @@ fn stdout(output: &std::process::Output) -> String {
 }
 
 const STATUS_JSON: &str = r#"{"profiles":[],"profile_errors":[]}"#;
+// Valid for both the opaque status object and the fleet export decoder.
+const VALID_EXPORT_JSON: &str = r#"{"complete":true,"profiles":[],"errors":[]}"#;
 
 fn exec_ok(stdout_text: &str) -> String {
     serde_json::json!({
@@ -60,6 +62,256 @@ fn stop(mut child: Child) -> std::process::Output {
 
 fn snapshot_path(env: &TestEnv, host: &str) -> std::path::PathBuf {
     env.state.join("snapshots").join(format!("{host}.json"))
+}
+
+#[test]
+fn api_exec_with_stdin_sends_the_bundle_field_and_reports_http_errors() {
+    use gha_fleet::api;
+    use gha_fleet::config::HostConfig;
+
+    let api_server = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
+    api_server.set_route(
+        "POST",
+        "/v1/machines/m_s1/exec",
+        "200 OK",
+        &exec_ok("applied"),
+    );
+    let host = HostConfig {
+        name: "s1".into(),
+        ssh: "s1".into(),
+        cli: "/opt/gha-runner-tui/4469c7b/bin/gha-runner-tui".into(),
+        config: "/etc/gha-runner-tui/config-live-20261117.yaml".into(),
+        timeout_seconds: 5,
+        instabox_machine_id: Some("m_s1".into()),
+        instabox_api_key_env: Some("S1_KEY".into()),
+    };
+    let bundle = "name: alpha\nmanaged_by: fleet\n";
+    let reply = api::exec_with_stdin(
+        &host,
+        &api_server.base,
+        "secret",
+        "'sudo' '-n' 'apply'",
+        bundle,
+        5,
+    )
+    .unwrap();
+    assert_eq!(reply.stdout, "applied");
+    let post = api_server
+        .recorded()
+        .into_iter()
+        .find(|request| request.method == "POST")
+        .expect("exec POST");
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["cmd"], "'sudo' '-n' 'apply'");
+    assert_eq!(body["stdin"], bundle);
+    assert_eq!(body["timeoutSeconds"], 5);
+    assert_eq!(body["noHistory"], true);
+    assert!(
+        !post.body.contains("base64"),
+        "stdin must not be base64 encoded"
+    );
+
+    api_server.set_route(
+        "POST",
+        "/v1/machines/m_s1/exec",
+        "400 Bad Request",
+        r#"{"error":{"code":"bad_request","message":"stdin exceeds limit"},"status":400}"#,
+    );
+    let error = api::exec_with_stdin(
+        &host,
+        &api_server.base,
+        "secret",
+        "'sudo' '-n' 'apply'",
+        bundle,
+        5,
+    )
+    .unwrap_err();
+    assert!(error.contains("400"), "{error}");
+    assert!(error.contains("bad_request"), "{error}");
+    assert!(error.contains("stdin exceeds limit"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
+}
+
+#[test]
+fn serve_startup_with_existing_pending_does_not_dispatch_before_observed_sleep() {
+    use gha_fleet::defer::{PendingFile, PendingProfile, PendingStatus};
+    use gha_fleet::hash::sha256_hex;
+
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
+    api.set_route(
+        "GET",
+        "/v1/machines/m_s1",
+        "200 OK",
+        r#"{"id":"m_s1","state":"running"}"#,
+    );
+    // This object is valid for both status (any object) and export (complete),
+    // so the round is fully fresh and the only thing preventing dispatch is the
+    // missing observed sleep.
+    api.set_route(
+        "POST",
+        "/v1/machines/m_s1/exec",
+        "200 OK",
+        &exec_ok(r#"{"complete":true,"profiles":[],"errors":[]}"#),
+    );
+    let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+    let yaml = "name: alpha\nmanaged_by: fleet\n";
+    let pending = PendingFile {
+        version: 1,
+        host: "s1".into(),
+        status: PendingStatus::Pending,
+        commit: "abcdef123".into(),
+        submitted_at: "2026-11-30T00:00:00Z".into(),
+        updated_at: "2026-11-30T00:00:00Z".into(),
+        create_only: false,
+        profiles: vec![PendingProfile {
+            name: "alpha".into(),
+            yaml: yaml.into(),
+            action: "create".into(),
+            original_sha: "absent".into(),
+            new_sha: sha256_hex(yaml.as_bytes()),
+        }],
+        blocked_reason: None,
+        last_attempt_at: None,
+        last_applied_at: None,
+        last_apply: None,
+        in_flight: None,
+    };
+    std::fs::create_dir_all(env.state.join("pending")).unwrap();
+    std::fs::write(
+        env.state.join("pending/s1.json"),
+        serde_json::to_string(&pending).unwrap(),
+    )
+    .unwrap();
+    let child = spawn_serve(&env, &api, &["serve", "--interval-seconds", "1"], "S1_KEY");
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            let raw = std::fs::read_to_string(snapshot_path(&env, "s1")).ok();
+            raw.map(|text| text.contains("\"reachability\":\"ok\""))
+                .unwrap_or(false)
+        }),
+        "serve never completed a fresh round"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let _ = stop(child);
+    let posts: Vec<serde_json::Value> = api
+        .recorded()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert!(
+        posts
+            .iter()
+            .all(|body| !body["cmd"].as_str().unwrap_or("").contains("'apply'")),
+        "startup dispatched without observing sleep: {posts:?}"
+    );
+    let pending: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.state.join("pending/s1.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["status"], "pending");
+}
+
+#[test]
+fn observed_sleep_then_fresh_round_dispatches_one_dry_run_and_blocks_on_bad_reply() {
+    use gha_fleet::defer::{PendingFile, PendingProfile, PendingStatus};
+    use gha_fleet::hash::sha256_hex;
+
+    let api = MockApi::start(r#"{"id":"m_s1","state":"sleeping"}"#);
+    api.set_route(
+        "GET",
+        "/v1/machines/m_s1",
+        "200 OK",
+        r#"{"id":"m_s1","state":"sleeping"}"#,
+    );
+    api.set_route(
+        "POST",
+        "/v1/machines/m_s1/exec",
+        "200 OK",
+        &exec_ok(r#"{"complete":true,"profiles":[],"errors":[]}"#),
+    );
+    let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+    let yaml = "name: alpha\nmanaged_by: fleet\n";
+    let pending = PendingFile {
+        version: 1,
+        host: "s1".into(),
+        status: PendingStatus::Pending,
+        commit: "abcdef123".into(),
+        submitted_at: "2026-11-30T00:00:00Z".into(),
+        updated_at: "2026-11-30T00:00:00Z".into(),
+        create_only: false,
+        profiles: vec![PendingProfile {
+            name: "alpha".into(),
+            yaml: yaml.into(),
+            action: "create".into(),
+            original_sha: "absent".into(),
+            new_sha: sha256_hex(yaml.as_bytes()),
+        }],
+        blocked_reason: None,
+        last_attempt_at: None,
+        last_applied_at: None,
+        last_apply: None,
+        in_flight: None,
+    };
+    std::fs::create_dir_all(env.state.join("pending")).unwrap();
+    std::fs::write(
+        env.state.join("pending/s1.json"),
+        serde_json::to_string(&pending).unwrap(),
+    )
+    .unwrap();
+    let child = spawn_serve(&env, &api, &["serve", "--interval-seconds", "1"], "S1_KEY");
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            let raw = std::fs::read_to_string(snapshot_path(&env, "s1")).ok();
+            raw.map(|text| text.contains("\"reachability\":\"asleep\""))
+                .unwrap_or(false)
+        }),
+        "serve never observed sleep"
+    );
+    api.set_route(
+        "GET",
+        "/v1/machines/m_s1",
+        "200 OK",
+        r#"{"id":"m_s1","state":"running"}"#,
+    );
+    assert!(
+        wait_for(Duration::from_secs(15), || {
+            let raw = std::fs::read_to_string(env.state.join("pending/s1.json")).ok();
+            raw.map(|text| text.contains("\"status\":\"blocked\""))
+                .unwrap_or(false)
+        }),
+        "pending was not blocked after the bad dry-run reply"
+    );
+    let _ = stop(child);
+    let posts: Vec<serde_json::Value> = api
+        .recorded()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    let apply_posts: Vec<_> = posts
+        .iter()
+        .filter(|body| body["cmd"].as_str().unwrap_or("").contains("'apply'"))
+        .collect();
+    assert_eq!(apply_posts.len(), 1, "one dry-run only: {apply_posts:?}");
+    assert!(apply_posts[0]["cmd"]
+        .as_str()
+        .unwrap()
+        .contains("'--dry-run'"));
+    assert!(
+        apply_posts[0].get("stdin").is_some(),
+        "bundle must use stdin"
+    );
+    assert!(apply_posts
+        .iter()
+        .all(|body| !body["cmd"].as_str().unwrap().contains("--expect-plan")));
+    let pending: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.state.join("pending/s1.json")).unwrap())
+            .unwrap();
+    assert_eq!(pending["status"], "blocked");
+    assert!(pending["blocked_reason"]
+        .as_str()
+        .unwrap()
+        .contains("dry-run result unknown"));
 }
 
 #[test]
@@ -114,7 +366,7 @@ fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
         "POST",
         "/v1/machines/m_s1/exec",
         "200 OK",
-        &exec_ok(STATUS_JSON),
+        &exec_ok(VALID_EXPORT_JSON),
     );
     let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
     let child = spawn_serve(&env, &api, &["serve", "--interval-seconds", "1"], "S1_KEY");
@@ -131,6 +383,10 @@ fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
     let raw = std::fs::read_to_string(snapshot_path(&env, "s1")).unwrap();
     let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(snapshot["last_attempt"]["reachability"], "ok");
+    assert!(
+        env.state.join("snapshots/s1.profiles.json").exists(),
+        "serve did not publish the profiles hash snapshot"
+    );
     assert_eq!(
         snapshot["last_ok"]["status"]["profiles"],
         serde_json::json!([])
@@ -145,21 +401,45 @@ fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
     // Serve must not touch SSH at all.
     assert!(env.argv_log("s1").is_empty(), "{}", env.argv_log("s1"));
 
-    // The exec command is a single safely quoted, read-only command.
-    let expected_cmd = "'sudo' '-n' '/opt/gha-runner-tui/4469c7b/bin/gha-runner-tui' \
-                        'status' '--config' '/etc/gha-runner-tui/config-live-20261117.yaml' \
-                        '--json' '--no-github'";
+    // Serve issues exactly two safe exec commands per round: status and the
+    // fleet export used to publish the profiles snapshot. Both must be quoted
+    // and never carry stdin or credentials in the command text.
+    let expected_status = "'sudo' '-n' '/opt/gha-runner-tui/4469c7b/bin/gha-runner-tui' \
+                           'status' '--config' '/etc/gha-runner-tui/config-live-20261117.yaml' \
+                           '--json' '--no-github'";
+    let expected_export = "'sudo' '-n' '/opt/gha-runner-tui/4469c7b/bin/gha-runner-tui' \
+                           'export' '--config' '/etc/gha-runner-tui/config-live-20261117.yaml' \
+                           '--owner' 'fleet' '--json'";
     let posts: Vec<_> = api
         .recorded()
         .into_iter()
         .filter(|request| request.method == "POST")
         .collect();
-    assert!(!posts.is_empty(), "serve sent no exec request");
+    assert!(
+        posts.len() >= 2,
+        "serve must issue status and export exec requests; got {:?}",
+        posts
+    );
+    let mut saw_status = false;
+    let mut saw_export = false;
     for post in &posts {
         let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-        assert_eq!(body["cmd"], expected_cmd);
+        let cmd = body["cmd"].as_str().expect("exec cmd string");
+        assert!(
+            cmd == expected_status || cmd == expected_export,
+            "unexpected exec command: {cmd}"
+        );
+        if cmd == expected_status {
+            saw_status = true;
+        } else {
+            saw_export = true;
+        }
         assert_eq!(body["timeoutSeconds"], 5);
         assert_eq!(body["noHistory"], true);
+        assert!(
+            body.get("stdin").is_none(),
+            "serve exec must not send stdin: {body}"
+        );
         assert!(
             post.headers
                 .lines()
@@ -168,6 +448,8 @@ fn serve_collects_status_through_api_exec_and_never_uses_ssh() {
             post.headers
         );
     }
+    assert!(saw_status, "serve never issued the status exec");
+    assert!(saw_export, "serve never issued the export exec");
 
     // Logs only state, never the node's raw stdout or credentials.
     assert!(err.contains("s1: ok"), "{err}");
@@ -419,7 +701,15 @@ fn argument_errors_for_serve_and_create_only_exit_2_before_any_ssh() {
         vec!["serve", "--yes"],
         vec!["status", "--interval-seconds", "60"],
         vec!["apply", "--create-only", "--prune"],
+        vec!["apply", "--defer", "--prune"],
+        vec!["plan", "--defer"],
+        vec!["status", "--defer"],
         vec!["status", "--create-only"],
+        vec!["gate"],
+        vec!["gate", "--yes", "s1"],
+        vec!["submit"],
+        vec!["pending", "drop"],
+        vec!["pending", "drop", "s1", "extra"],
         vec!["plan", "--create-only"],
         vec!["adopt", "--create-only", "--match", "*"],
         vec!["import", "--create-only"],

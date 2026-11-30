@@ -1,0 +1,103 @@
+#!/bin/sh
+# Fixed-whitelist wrapper installed at /usr/local/bin/gha-fleet on the center.
+#
+# This is a repository template: replace @SUDO@ with /usr/bin/sudo and @BIN@
+# with the versioned absolute binary path (for example
+# /opt/gha-fleet/<sha>/gha-fleet) before installing it as root:root 0755.
+#
+# The wrapper deliberately does not forward the caller's arguments, flags,
+# environment, executable path or working directory. Every allowed form is
+# spelled out below and always passes --dir /etc/gha-fleet.
+#
+# Least privilege:
+#   gate             -> root, because reading the controller journal requires
+#                       journal access; gate only reads config/snapshots/log.
+#   submit/pending   -> gha-fleet, which owns the state directory and never
+#                       needs journal or credential access.
+#   status --cached  -> gha-fleet, read-only state.
+#
+# Required sudoers entries (replace <ssh-user>, <sha> and <host> with each
+# configured runner host; do not use a wildcard for the whole command line --
+# it would also permit `serve` or other subcommands as root):
+#   <ssh-user> ALL=(root) NOPASSWD: /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+#     HOME=/nonexistent LC_ALL=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet gate <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+#     HOME=/nonexistent LC_ALL=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet status --cached
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... submit <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending drop <host>
+# List each host explicitly. The wrapper itself enforces the same whitelist, so
+# sudoers remains a second, independent boundary.
+
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+cd /
+
+SUDO='@SUDO@'
+BIN='@BIN@'
+DIR=/etc/gha-fleet
+MAX_SUBMIT_BYTES=1048576
+
+usage() {
+    echo "gha-fleet: unsupported wrapper invocation" >&2
+    exit 2
+}
+
+valid_host() {
+    case "${1-}" in
+        ''|all|*[!a-z0-9-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+run_as_user() {
+    exec "$SUDO" -n -u gha-fleet env -i \
+        PATH="$PATH" HOME=/nonexistent LC_ALL=C \
+        "$BIN" --dir "$DIR" "$@"
+}
+
+run_as_root() {
+    exec "$SUDO" -n env -i \
+        PATH="$PATH" HOME=/nonexistent LC_ALL=C \
+        "$BIN" --dir "$DIR" "$@"
+}
+
+case "${1-}" in
+    status)
+        [ "$#" -eq 2 ] && [ "$2" = "--cached" ] || usage
+        run_as_user status --cached
+        ;;
+    gate)
+        [ "$#" -eq 2 ] || usage
+        valid_host "$2" || usage
+        run_as_root gate "$2"
+        ;;
+    submit)
+        [ "$#" -eq 2 ] || usage
+        valid_host "$2" || usage
+        # Feed at most one byte over the documented 1 MiB limit. A longer
+        # submission therefore reaches the validator as oversized and is
+        # rejected instead of being buffered without bound.
+        head -c $((MAX_SUBMIT_BYTES + 1)) | run_as_user submit "$2"
+        ;;
+    pending)
+        if [ "$#" -eq 1 ]; then
+            run_as_user pending
+        elif [ "$#" -eq 2 ]; then
+            valid_host "$2" || usage
+            run_as_user pending "$2"
+        elif [ "$#" -eq 3 ] && [ "$2" = "drop" ]; then
+            valid_host "$3" || usage
+            run_as_user pending drop "$3"
+        else
+            usage
+        fi
+        ;;
+    *)
+        usage
+        ;;
+esac

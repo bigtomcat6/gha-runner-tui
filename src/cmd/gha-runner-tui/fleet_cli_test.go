@@ -150,6 +150,11 @@ func TestCLIApplyJSONExitCodesPlanExecuteStaleAndPrune(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &plan); err != nil || code != 0 || stderr != "" || plan.Phase != "plan" || plan.PlanID == "" || len(plan.Results) != 1 {
 		t.Fatalf("plan=%s code=%d err=%q decode=%v", out, code, stderr, err)
 	}
+	// The unchanged profile's stored bytes equal the bundle document bytes, so
+	// both dry-run hashes must be present and identical in the wire JSON.
+	if plan.Results[0].DiskSHA == "" || plan.Results[0].DiskSHA != plan.Results[0].InputSHA {
+		t.Fatalf("dry-run plan lacks matching hashes: %+v", plan.Results[0])
+	}
 	code, out, stderr = f.runInput(t, bundle, "apply", "-f", "-", "--owner", "fleet", "--json", "--expect-plan", plan.PlanID)
 	var execute app.FleetReport
 	if err := json.Unmarshal([]byte(out), &execute); err != nil || code != 0 || stderr != "" || execute.Phase != "execute" || !execute.Complete || execute.Results[0].Action != "unchanged" {

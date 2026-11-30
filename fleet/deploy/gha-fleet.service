@@ -10,7 +10,7 @@
 # symlink is used, so `systemctl cat` names the exact running build.
 
 [Unit]
-Description=gha-fleet read-only status center
+Description=gha-fleet status and deferred apply center
 After=network-online.target
 Wants=network-online.target
 
@@ -27,8 +27,8 @@ EnvironmentFile=/etc/gha-fleet/instabox.env
 ExecStart=/opt/gha-fleet/@SHA@/gha-fleet --dir /etc/gha-fleet serve
 Restart=on-failure
 RestartSec=10s
-# T4 v1 only collects snapshots; this cap bounds one sequential status round.
-# The completion criterion records the measured resident set.
+# T4 v1 collects snapshots and dispatches deferred apply. This cap bounds one
+# sequential round; the completion criterion records the measured resident set.
 MemoryMax=32M
 # Creates /var/lib/gha-fleet owned by the service user and makes it the
 # writable state path under ProtectSystem=strict. fleet.toml's state_dir must

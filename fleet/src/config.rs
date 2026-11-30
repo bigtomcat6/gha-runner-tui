@@ -7,10 +7,16 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 pub const MAX_TIMEOUT_SECONDS: u64 = 3600;
+pub const DEFAULT_CONTROLLER_UNIT: &str = "instabox-controller-live-20261117.service";
 
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
     pub state_dir: PathBuf,
+    /// Optional SSH destination for the center host. Required only by
+    /// `apply --defer`, which asks the center wrapper for a fresh gate.
+    pub center_ssh: Option<String>,
+    /// systemd unit whose journal is read by `gha-fleet gate`.
+    pub controller_unit: String,
     pub hosts: BTreeMap<String, HostConfig>,
 }
 
@@ -30,7 +36,15 @@ pub struct HostConfig {
 struct FleetFile {
     state_dir: String,
     #[serde(default)]
+    center_ssh: Option<String>,
+    #[serde(default = "default_controller_unit")]
+    controller_unit: String,
+    #[serde(default)]
     hosts: BTreeMap<String, HostFile>,
+}
+
+fn default_controller_unit() -> String {
+    DEFAULT_CONTROLLER_UNIT.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +88,11 @@ fn validate(file: FleetFile) -> Result<FleetConfig, String> {
         ));
     }
     let state_dir = PathBuf::from(&file.state_dir);
+    let center_ssh = match file.center_ssh {
+        Some(target) => Some(validate_ssh_target("center", &target)?),
+        None => None,
+    };
+    validate_controller_unit(&file.controller_unit)?;
 
     let mut hosts = BTreeMap::new();
     for (name, host) in file.hosts {
@@ -105,7 +124,25 @@ fn validate(file: FleetFile) -> Result<FleetConfig, String> {
             },
         );
     }
-    Ok(FleetConfig { state_dir, hosts })
+    Ok(FleetConfig {
+        state_dir,
+        center_ssh,
+        controller_unit: file.controller_unit,
+        hosts,
+    })
+}
+
+fn validate_controller_unit(unit: &str) -> Result<(), String> {
+    if unit.is_empty()
+        || !unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
+    {
+        return Err(format!(
+            "fleet.toml: controller_unit {unit:?} may contain only [A-Za-z0-9._@-]"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_host_name(name: &str) -> Result<(), String> {

@@ -16,10 +16,12 @@ use serde_json::Value;
 
 use crate::api;
 use crate::config::{FleetConfig, HostConfig};
-use crate::contract::{parse_status_json, Reachability};
+use crate::contract::{parse_status_json, ExportOutput, Reachability};
+use crate::defer;
 use crate::gate::{Gate, GateOutcome};
+use crate::hash::sha256_hex;
 use crate::remote;
-use crate::state::{self, Snapshot, SnapshotAttempt, SnapshotOk};
+use crate::state::{self, ProfileHash, ProfilesSnapshot, Snapshot, SnapshotAttempt, SnapshotOk};
 use crate::time::{format_rfc3339, now_seconds};
 
 /// One minute of slack so a round that overruns slightly is not "stale".
@@ -67,6 +69,34 @@ impl RoundDeps for ProdDeps<'_> {
     }
 }
 
+impl defer::DispatchDeps for ProdDeps<'_> {
+    fn gate_strict(&self, host: &HostConfig) -> GateOutcome {
+        self.gate.check_strict(host)
+    }
+
+    fn exec_stdin(
+        &self,
+        host: &HostConfig,
+        command: &str,
+        stdin: &str,
+        timeout_seconds: u64,
+    ) -> Result<api::ExecReply, String> {
+        let key = api::api_key(host)?;
+        api::exec_with_stdin(
+            host,
+            self.gate.base(),
+            &key,
+            command,
+            stdin,
+            timeout_seconds,
+        )
+    }
+
+    fn now(&self) -> i64 {
+        now_seconds()
+    }
+}
+
 /// The argv the node must run. Every element is single-quoted for the remote
 /// shell; `sudo -n` follows the centre's existing convention.
 pub fn status_command(host: &HostConfig) -> String {
@@ -83,6 +113,28 @@ pub fn status_command(host: &HostConfig) -> String {
         .join(" ")
 }
 
+/// The one additional read issued on an awake host: a complete fleet export.
+pub fn export_command(host: &HostConfig) -> String {
+    let mut parts = vec!["sudo".to_string(), "-n".to_string(), host.cli.clone()];
+    parts.extend(
+        [
+            "export",
+            "--config",
+            &host.config,
+            "--owner",
+            "fleet",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    parts
+        .iter()
+        .map(|part| remote::shell_quote(part))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// How one host's round ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundOutcome {
@@ -91,9 +143,14 @@ pub struct RoundOutcome {
     pub status: Option<Value>,
     /// False when the round failed and the previous `last_ok` was kept.
     pub fresh: bool,
+    /// True only when this round's export was an authoritative complete export
+    /// and its hash snapshot was published.
+    pub export_fresh: bool,
     /// A snapshot read or write failure. `run` logs it once per distinct
     /// message.
     pub write_error: Option<String>,
+    /// A brief export failure category, never raw node output.
+    pub export_error: Option<String>,
 }
 
 /// Run one round over every host and write snapshots. Returns the outcomes in
@@ -124,20 +181,26 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
     on_outcome: &mut F,
 ) -> RoundOutcome {
     let attempt_at = format_rfc3339(deps.now());
-    let outcome = match deps.gate(host) {
+    let gate = deps.gate(host);
+    let gate_open = matches!(gate, GateOutcome::Open);
+    let mut outcome = match gate {
         GateOutcome::Asleep(message) => RoundOutcome {
             host: host.name.clone(),
             reachability: Reachability::Asleep(message),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         },
         GateOutcome::Error(message) => RoundOutcome {
             host: host.name.clone(),
             reachability: Reachability::Error(message),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         },
         GateOutcome::Open => match deps.exec(host, &status_command(host), host.timeout_seconds) {
             Err(message) => RoundOutcome {
@@ -145,11 +208,41 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
                 reachability: Reachability::Unknown(message),
                 status: None,
                 fresh: false,
+                export_fresh: false,
                 write_error: None,
+                export_error: None,
             },
             Ok(reply) => classify_reply(host, &reply),
         },
     };
+
+    if gate_open {
+        match deps.exec(host, &export_command(host), host.timeout_seconds) {
+            Ok(reply) => match classify_export(&reply) {
+                Ok(profiles) => {
+                    let observed_at = format_rfc3339(deps.now());
+                    let snapshot = ProfilesSnapshot {
+                        observed_at,
+                        profiles,
+                    };
+                    match state::write_profiles_snapshot(&config.state_dir, &host.name, &snapshot) {
+                        Ok(()) => outcome.export_fresh = true,
+                        Err(message) => {
+                            outcome.write_error = Some(format!(
+                                "write profiles snapshot for {}: {message}",
+                                host.name
+                            ));
+                        }
+                    }
+                }
+                Err(reason) => outcome.export_error = Some(reason.to_string()),
+            },
+            Err(_) => {
+                outcome.export_error = Some("the export request failed".into());
+            }
+        }
+    }
+
     // The successful reply may arrive long after the gate call and the exec
     // round trip. `last_attempt.at` stays the attempt start; `last_ok` is
     // stamped only after the reply, so a slow node cannot look fresher than it
@@ -161,14 +254,58 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
     };
     let snapshot = build_snapshot(config, host, &outcome, &attempt_at, &observed_at);
     on_outcome(&outcome);
-    let mut outcome = outcome;
-    outcome.write_error = match snapshot {
-        Ok(snapshot) => state::write_snapshot(&config.state_dir, &host.name, &snapshot)
-            .err()
-            .map(|message| format!("write snapshot for {}: {message}", host.name)),
-        Err(message) => Some(message),
-    };
+    match snapshot {
+        Ok(snapshot) => {
+            if let Err(message) = state::write_snapshot(&config.state_dir, &host.name, &snapshot) {
+                if outcome.write_error.is_none() {
+                    outcome.write_error =
+                        Some(format!("write snapshot for {}: {message}", host.name));
+                }
+            }
+        }
+        Err(message) => {
+            if outcome.write_error.is_none() {
+                outcome.write_error = Some(message);
+            }
+        }
+    }
     outcome
+}
+
+/// Decode only an authoritative, complete export and hash the raw decoded YAML
+/// bytes of each profile. Anything else leaves the previous hash snapshot
+/// untouched.
+fn classify_export(reply: &api::ExecReply) -> Result<Vec<ProfileHash>, &'static str> {
+    if reply.timed_out || reply.truncated || reply.invalid_utf8 {
+        return Err("the export result is unknown");
+    }
+    if reply.exit_code != 0 {
+        return Err("the node exported an incomplete or rejected report");
+    }
+    let export: ExportOutput =
+        crate::contract::parse_json(&reply.stdout).map_err(|_| "the export is not valid JSON")?;
+    if !export.complete || !export.errors.is_empty() {
+        return Err("the node exported an incomplete report");
+    }
+    let mut profiles = Vec::with_capacity(export.profiles.len());
+    let mut names = std::collections::BTreeSet::new();
+    for profile in &export.profiles {
+        if profile.owner != "fleet" {
+            return Err("the export contained a non-fleet profile");
+        }
+        if crate::state::validate_profile_name(&profile.name).is_err() {
+            return Err("the export contained an unsafe profile name");
+        }
+        if !names.insert(profile.name.clone()) {
+            return Err("the export contained a duplicate profile name");
+        }
+        profiles.push(ProfileHash {
+            name: profile.name.clone(),
+            sha256: sha256_hex(profile.yaml.as_bytes()),
+        });
+    }
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(profiles)
 }
 
 /// Turn an api-exec answer into an outcome. Only a complete, untruncated,
@@ -183,7 +320,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             )),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
     }
     if reply.truncated {
@@ -194,7 +333,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             ),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
     }
     if reply.invalid_utf8 {
@@ -203,7 +344,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             reachability: Reachability::Unknown("the node's answer was not valid UTF-8".into()),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
     }
     if reply.exit_code != 0 {
@@ -215,7 +358,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             )),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
     }
     match parse_status_json(&reply.stdout) {
@@ -224,7 +369,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             reachability: Reachability::Ok,
             status: Some(status),
             fresh: true,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         },
         Ok(_) => RoundOutcome {
             host: host.name.clone(),
@@ -233,7 +380,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             ),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         },
         Err(_) => RoundOutcome {
             host: host.name.clone(),
@@ -242,7 +391,9 @@ fn classify_reply(host: &HostConfig, reply: &api::ExecReply) -> RoundOutcome {
             ),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         },
     }
 }
@@ -338,6 +489,60 @@ impl TransitionLog {
                 eprintln!("gha-fleet serve: {}", message);
             }
         }
+        if let Some(message) = &outcome.export_error {
+            let text = format!("{}: {}", outcome.host, message);
+            if !self
+                .seen_errors
+                .contains(&(outcome.host.clone(), text.clone()))
+            {
+                self.seen_errors.push((outcome.host.clone(), text.clone()));
+                eprintln!("gha-fleet serve: {text}");
+            }
+        }
+    }
+}
+
+/// In-memory proof that serve itself saw a host sleep. It is deliberately not
+/// persisted: a restarted serve must observe a new sleep before dispatching.
+#[derive(Default)]
+pub struct WakeTracker {
+    seen_asleep: std::collections::BTreeSet<String>,
+    disabled: std::collections::BTreeSet<String>,
+    next_epoch: u64,
+}
+
+impl WakeTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return a new wake epoch only when this same process previously observed
+    /// the host asleep and the current round has both a fresh status and a
+    /// fresh complete export. The marker is consumed, so one wake can trigger
+    /// at most one dispatch attempt.
+    pub fn observe(&mut self, outcome: &RoundOutcome) -> Option<u64> {
+        if self.disabled.contains(&outcome.host) {
+            return None;
+        }
+        if matches!(outcome.reachability, Reachability::Asleep(_)) {
+            self.seen_asleep.insert(outcome.host.clone());
+            return None;
+        }
+        if outcome.reachability.is_ok()
+            && outcome.fresh
+            && outcome.export_fresh
+            && self.seen_asleep.remove(&outcome.host)
+        {
+            self.next_epoch += 1;
+            return Some(self.next_epoch);
+        }
+        None
+    }
+
+    /// A durable-state failure must stop dispatches for this host for the rest
+    /// of this process, not retry on the next round.
+    pub fn disable(&mut self, host: &str) {
+        self.disabled.insert(host.to_string());
     }
 }
 
@@ -396,6 +601,10 @@ pub fn run(config: &FleetConfig, interval_seconds: u64) -> i32 {
     );
     let deps = ProdDeps { gate: &gate };
     let mut log = TransitionLog::new();
+    let mut wake = WakeTracker::new();
+    for message in defer::recover_in_flight(config) {
+        eprintln!("gha-fleet serve: {message}");
+    }
     let mut seen_write_errors: Vec<String> = Vec::new();
     let interval = Duration::from_secs(interval_seconds);
     let mut next_start = Instant::now();
@@ -409,6 +618,54 @@ pub fn run(config: &FleetConfig, interval_seconds: u64) -> i32 {
                     }
                     seen_write_errors.push(message.clone());
                     eprintln!("gha-fleet serve: {message}");
+                }
+            }
+        }
+        for outcome in &outcomes {
+            let Some(epoch) = wake.observe(outcome) else {
+                continue;
+            };
+            let Some(host) = config.hosts.get(&outcome.host) else {
+                continue;
+            };
+            match defer::dispatch_pending(config, host, &deps) {
+                defer::DispatchResult::Idle => {}
+                defer::DispatchResult::Skipped(message) => {
+                    eprintln!(
+                        "gha-fleet serve: {}: wake {}: pending left for the next wake: {message}",
+                        host.name, epoch
+                    );
+                }
+                defer::DispatchResult::Applied {
+                    profiles,
+                    plan_id,
+                    warning,
+                } => {
+                    eprintln!(
+                        "gha-fleet serve: {}: wake {}: applied {profiles} pending profile(s) \
+                         with plan {plan_id}",
+                        host.name, epoch
+                    );
+                    if let Some(warning) = warning {
+                        eprintln!(
+                            "gha-fleet serve: {}: applied but profiles snapshot update failed: {}",
+                            host.name, warning
+                        );
+                    }
+                }
+                defer::DispatchResult::Blocked { reason } => {
+                    eprintln!(
+                        "gha-fleet serve: {}: wake {}: pending blocked: {reason}",
+                        host.name, epoch
+                    );
+                }
+                defer::DispatchResult::StateError(message) => {
+                    eprintln!(
+                        "gha-fleet serve: {}: dispatch state error; disabling dispatch for \
+                         this process: {message}",
+                        host.name
+                    );
+                    wake.disable(&host.name);
                 }
             }
         }
@@ -809,14 +1066,18 @@ instabox_api_key_env = "S1_KEY"
             reachability: Reachability::Ok,
             status: None,
             fresh: true,
+            export_fresh: true,
             write_error: None,
+            export_error: None,
         };
         let asleep = RoundOutcome {
             host: "s1".into(),
             reachability: Reachability::Asleep("asleep(sleeping)".into()),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
         let error = RoundOutcome {
             host: "s1".into(),
@@ -825,7 +1086,9 @@ instabox_api_key_env = "S1_KEY"
             ),
             status: None,
             fresh: false,
+            export_fresh: false,
             write_error: None,
+            export_error: None,
         };
         log.observe(&ok);
         log.observe(&ok); // no change: silent
@@ -833,6 +1096,157 @@ instabox_api_key_env = "S1_KEY"
         log.observe(&asleep); // no change: silent
         log.observe(&error);
         log.observe(&error); // same error: silent
+    }
+
+    #[test]
+    fn export_hashes_raw_yaml_and_rejects_incomplete_reports() {
+        let reply = api::ExecReply {
+            stdout: serde_json::json!({
+                "complete": true,
+                "profiles": [
+                    {"name": "a", "path": "/p/a.yaml", "owner": "fleet", "yaml": "name: a\n"},
+                    {"name": "b", "path": "/p/b.yaml", "owner": "fleet", "yaml": "name: b"}
+                ],
+                "errors": []
+            })
+            .to_string(),
+            exit_code: 0,
+            timed_out: false,
+            truncated: false,
+            invalid_utf8: false,
+            timeout_seconds: 7,
+        };
+        let profiles = classify_export(&reply).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].sha256, crate::hash::sha256_hex(b"name: a\n"));
+        // Raw YAML bytes: no implicit final newline is added for b.
+        assert_eq!(profiles[1].sha256, crate::hash::sha256_hex(b"name: b"));
+
+        let incomplete = api::ExecReply {
+            stdout: serde_json::json!({
+                "complete": false,
+                "profiles": [],
+                "errors": [{"path": "/p/x", "error": "bad"}]
+            })
+            .to_string(),
+            exit_code: 1,
+            ..reply
+        };
+        assert!(classify_export(&incomplete).is_err());
+    }
+
+    #[test]
+    fn incomplete_export_keeps_the_previous_profiles_snapshot() {
+        let dir = temp_dir("export-incomplete");
+        let config = config(&dir);
+        let previous = ProfilesSnapshot {
+            observed_at: "2026-11-30T00:00:00Z".into(),
+            profiles: vec![ProfileHash {
+                name: "keep".into(),
+                sha256: crate::hash::sha256_hex(b"old"),
+            }],
+        };
+        state::write_profiles_snapshot(&config.state_dir, "s1", &previous).unwrap();
+        let deps = FakeDeps::new(
+            vec![GateOutcome::Open],
+            vec![
+                ok_reply(),
+                Ok(api::ExecReply {
+                    stdout: serde_json::json!({
+                        "complete": false,
+                        "profiles": [],
+                        "errors": [{"path": "/p/x", "error": "bad"}]
+                    })
+                    .to_string(),
+                    exit_code: 1,
+                    timed_out: false,
+                    truncated: false,
+                    invalid_utf8: false,
+                    timeout_seconds: 7,
+                }),
+            ],
+        );
+        let outcomes = run_round(&config, &deps);
+        assert!(!outcomes[0].export_fresh);
+        assert!(outcomes[0].export_error.is_some());
+        let kept = state::load_profiles_snapshot(&config.state_dir, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept, previous);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wake_tracker_requires_observed_sleep_and_fresh_status_plus_export() {
+        let mut tracker = WakeTracker::new();
+        let outcome = |reachability: Reachability, fresh: bool, export_fresh: bool| RoundOutcome {
+            host: "s1".into(),
+            reachability,
+            status: None,
+            fresh,
+            export_fresh,
+            write_error: None,
+            export_error: None,
+        };
+        // Starting already ok is not a wake.
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Ok, true, true)),
+            None
+        );
+        // unknown/unreachable -> ok is not a wake either.
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Unknown("x".into()), false, false)),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Ok, true, true)),
+            None
+        );
+        // Observed sleep, but an export failure must not dispatch; the marker
+        // stays until a complete status+export round.
+        assert_eq!(
+            tracker.observe(&outcome(
+                Reachability::Asleep("asleep".into()),
+                false,
+                false
+            )),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Ok, true, false)),
+            None
+        );
+        let epoch = tracker
+            .observe(&outcome(Reachability::Ok, true, true))
+            .expect("first complete wake round");
+        // The same wake cannot replay.
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Ok, true, true)),
+            None
+        );
+        // A new sleep starts a new epoch.
+        tracker.observe(&outcome(
+            Reachability::Asleep("asleep".into()),
+            false,
+            false,
+        ));
+        assert!(
+            tracker
+                .observe(&outcome(Reachability::Ok, true, true))
+                .unwrap()
+                > epoch
+        );
+        // Disabled hosts never dispatch again.
+        tracker.disable("s1");
+        tracker.observe(&outcome(
+            Reachability::Asleep("asleep".into()),
+            false,
+            false,
+        ));
+        assert_eq!(
+            tracker.observe(&outcome(Reachability::Ok, true, true)),
+            None
+        );
     }
 
     #[test]

@@ -9,7 +9,9 @@
       "restart_needed": true,
       "outcome": "done",
       "restart": "queued",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "b-update-restart",
@@ -17,7 +19,9 @@
       "restart_needed": true,
       "outcome": "done",
       "restart": "queued",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "c-update-format",
@@ -25,7 +29,9 @@
       "restart_needed": false,
       "outcome": "done",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "d-unchanged",
@@ -33,7 +39,9 @@
       "restart_needed": false,
       "outcome": "done",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "e-restart",
@@ -41,7 +49,9 @@
       "restart_needed": true,
       "outcome": "done",
       "restart": "skipped_inactive",
-      "message": "unit not active"
+      "message": "unit not active",
+      "disk_sha": null,
+      "input_sha": null
     }
   ]
 }

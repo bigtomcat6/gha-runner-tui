@@ -94,6 +94,27 @@ impl TestEnv {
         self
     }
 
+    /// Add the optional center SSH destination to the generated fleet.toml.
+    pub fn set_center_ssh(&self, target: &str) -> &Self {
+        let path = self.expected.join("fleet.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("center_ssh = {target:?}\n{text}")).unwrap();
+        self
+    }
+
+    pub fn write_fake_journal(&self, text: &str) -> &Self {
+        let path = self.fake.join("journalctl");
+        fs::write(&path, format!("#!/bin/sh\ncat <<'EOF'\n{text}\nEOF\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        self
+    }
+
     pub fn response_dir(&self) -> PathBuf {
         let dir = self.root.join("responses");
         fs::create_dir_all(&dir).unwrap();
@@ -185,6 +206,29 @@ impl TestEnv {
     }
 
     pub fn run(&self, args: &[&str], extra_env: &[(&str, &str)], stdin: Stdio) -> Output {
+        let mut command = self.command(args, extra_env);
+        command.stdin(stdin);
+        command.output().expect("run gha-fleet")
+    }
+
+    pub fn run_yes(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        self.run(args, extra_env, Stdio::null())
+    }
+
+    pub fn run_stdin(&self, args: &[&str], extra_env: &[(&str, &str)], stdin: &str) -> Output {
+        let mut command = self.command(args, extra_env);
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn().expect("spawn gha-fleet");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("run gha-fleet")
+    }
+
+    fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gha-fleet"));
         command
             .arg("--dir")
@@ -196,17 +240,12 @@ impl TestEnv {
                 format!("{}:{}", self.fake.display(), env::var("PATH").unwrap()),
             )
             .env("FAKE_SSH_DIR", self.root.join("responses"))
-            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        command.output().expect("run gha-fleet")
-    }
-
-    pub fn run_yes(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-        self.run(args, extra_env, Stdio::null())
+        command
     }
 
     fn write_config(&self) {
@@ -251,6 +290,8 @@ for arg in "$@"; do
     "'export'") cmd=export ;;
     "'apply'") cmd=apply ;;
     "'adopt'") cmd=adopt ;;
+    "'gate'") cmd=gate ;;
+    "'submit'") cmd=submit ;;
     "'mode'") cmd=mode ;;
     "'start'") cmd=start ;;
     "'stop'") cmd=stop ;;

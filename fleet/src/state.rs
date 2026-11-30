@@ -289,6 +289,53 @@ pub struct SnapshotAttempt {
     pub error: Option<String>,
 }
 
+/// Hashes only: the observed fleet profiles for one host. Unlike a full
+/// snapshot this file is only replaced by a complete, authoritative export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilesSnapshot {
+    pub observed_at: String,
+    pub profiles: Vec<ProfileHash>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileHash {
+    pub name: String,
+    pub sha256: String,
+}
+
+pub fn profiles_snapshot_path(state_dir: &Path, host: &str) -> PathBuf {
+    state_dir
+        .join("snapshots")
+        .join(format!("{host}.profiles.json"))
+}
+
+pub fn load_profiles_snapshot(
+    state_dir: &Path,
+    host: &str,
+) -> Result<Option<ProfilesSnapshot>, String> {
+    let path = profiles_snapshot_path(state_dir, host);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let snapshot: ProfilesSnapshot =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    Ok(Some(snapshot))
+}
+
+pub fn write_profiles_snapshot(
+    state_dir: &Path,
+    host: &str,
+    snapshot: &ProfilesSnapshot,
+) -> Result<(), String> {
+    write_json_atomic(
+        &state_dir.join("snapshots"),
+        &format!("{host}.profiles.json"),
+        snapshot,
+    )
+}
+
 /// The serve interval the last `serve` process ran with. `status --cached`
 /// reads it to decide what "3 periods" means; without a marker the default
 /// serve interval applies, so snapshots stay readable across versions.
@@ -334,7 +381,7 @@ pub fn write_serve_interval(state_dir: &Path, interval_seconds: u64) -> Result<(
     write_json_atomic(state_dir, "serve.json", &value)
 }
 
-fn write_json_atomic(
+pub(crate) fn write_json_atomic(
     dir: &Path,
     file_name: &str,
     value: &impl serde::Serialize,
@@ -377,6 +424,11 @@ fn write_json_atomic(
     if let Err(e) = fs::rename(&temp_path, dir.join(file_name)) {
         let _ = fs::remove_file(&temp_path);
         return Err(format!("rename {}: {e}", dir.join(file_name).display()));
+    }
+    // Make the rename durable too. A best-effort directory sync is enough for
+    // callers that cannot proceed after a machine crash anyway.
+    if let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }

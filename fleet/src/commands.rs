@@ -1,6 +1,7 @@
 //! Command implementations: status, plan, apply, adopt, import, runtime.
 
 use std::io::Write;
+use std::process::Command;
 
 use serde_json::{json, Value};
 
@@ -10,6 +11,7 @@ use crate::contract::{
     action_summary, failure_message, has_changes, is_rejected, parse_json, parse_status_json,
     ExportOutput, PlanOutput, Reachability, RuntimeOutput,
 };
+use crate::defer;
 use crate::gate::{Gate, GateOutcome};
 use crate::remote::{self, RawReply, RemoteError};
 use crate::state::{self, ImportAction, ImportPlan};
@@ -223,6 +225,8 @@ struct StatusHostResult {
     reachability: Reachability,
     status: Option<Value>,
     note: Option<String>,
+    /// Summary of the pending file, never its YAML.
+    pending: Option<defer::PendingSummary>,
     /// True when --cached had no snapshot at all. It is not a failure before
     /// serve (T4) has ever run.
     missing: bool,
@@ -237,6 +241,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
             status: None,
             note: None,
             missing: false,
+            pending: None,
         };
     }
     if access == Access::Error {
@@ -246,6 +251,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
             status: None,
             note: None,
             missing: false,
+            pending: None,
         };
     }
     match remote::execute(host, &argv_status(host), None) {
@@ -255,6 +261,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
             status: None,
             note: None,
             missing: false,
+            pending: None,
         },
         Ok(raw) => match parse_status_json(&raw.stdout) {
             Err(_) => StatusHostResult {
@@ -263,6 +270,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
                 status: None,
                 note: None,
                 missing: false,
+                pending: None,
             },
             Ok(status) => {
                 if raw.exit_code == 0 {
@@ -272,6 +280,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
                         status: Some(status),
                         note: None,
                         missing: false,
+                        pending: None,
                     }
                 } else {
                     StatusHostResult {
@@ -283,6 +292,7 @@ fn status_worker(ctx: &Context, host: &HostConfig) -> StatusHostResult {
                         status: Some(status),
                         note: None,
                         missing: false,
+                        pending: None,
                     }
                 }
             }
@@ -329,6 +339,7 @@ fn print_json_hosts(results: &[StatusHostResult]) {
                 "reachability": result.reachability.label(),
                 "error": result.reachability.message(),
                 "status": result.status,
+                "pending": result.pending,
             })
         })
         .collect();
@@ -354,6 +365,26 @@ fn print_status_result(result: &StatusHostResult) {
     }
     if let Some(note) = &result.note {
         println!("  {note}");
+    }
+    if let Some(pending) = &result.pending {
+        let last = pending.last_attempt_at.as_deref().unwrap_or("never");
+        match pending.status {
+            "applied" => println!(
+                "  pending: none; last applied {}",
+                pending.last_applied_at.as_deref().unwrap_or("unknown")
+            ),
+            "blocked" => println!(
+                "  pending: {} profile(s), submitted {}, blocked: {}; last dispatch {}",
+                pending.profiles,
+                pending.submitted_at,
+                pending.blocked_reason.as_deref().unwrap_or("unknown"),
+                last
+            ),
+            status => println!(
+                "  pending: {} profile(s), submitted {}, {}; last dispatch {}",
+                pending.profiles, pending.submitted_at, status, last
+            ),
+        }
     }
 }
 
@@ -461,6 +492,7 @@ pub fn status_cached(ctx: &Context, hosts: &[HostConfig], json_output: bool) -> 
                     status: None,
                     note: None,
                     missing: false,
+                    pending: None,
                 });
             }
             Ok(None) => results.push(StatusHostResult {
@@ -469,6 +501,7 @@ pub fn status_cached(ctx: &Context, hosts: &[HostConfig], json_output: bool) -> 
                 status: None,
                 note: Some("no snapshot available (serve has not completed a round)".into()),
                 missing: true,
+                pending: None,
             }),
             Ok(Some(snapshot)) => {
                 let reachability = snapshot
@@ -513,7 +546,20 @@ pub fn status_cached(ctx: &Context, hosts: &[HostConfig], json_output: bool) -> 
                     status: snapshot.last_ok.and_then(|ok| ok.status),
                     note: Some(note),
                     missing: false,
+                    pending: None,
                 });
+            }
+        }
+    }
+    for result in &mut results {
+        match defer::pending_summary(&ctx.config.state_dir, &result.name) {
+            Ok(pending) => result.pending = pending,
+            Err(message) => {
+                let note = result.note.get_or_insert_with(String::new);
+                if !note.is_empty() {
+                    note.push_str("; ");
+                }
+                note.push_str(&format!("pending state is unreadable: {message}"));
             }
         }
     }
@@ -910,6 +956,7 @@ fn exec_exit(results: &[ExecResult]) -> i32 {
 struct PreparedHost<'a> {
     host: &'a HostConfig,
     bundle: String,
+    entries: Vec<crate::bundle::BundleEntry>,
 }
 
 fn read_bundles<'a>(
@@ -925,6 +972,7 @@ fn read_bundles<'a>(
             BundleState::Ready => prepared.push(PreparedHost {
                 host,
                 bundle: bundle.text,
+                entries: bundle.entries,
             }),
             BundleState::Missing | BundleState::Empty => empty.push(host.name.clone()),
         }
@@ -1228,6 +1276,460 @@ pub fn adopt(ctx: &Context, hosts: &[HostConfig], glob: &str, owner: &str, yes: 
 
 fn combine_exit(left: i32, right: i32) -> i32 {
     left.max(right)
+}
+
+// ---------------------------------------------------------------------------
+// deferred apply
+
+/// Read the center gate through the fixed wrapper. No node connection happens
+/// here; the gate report decides whether the direct path is allowed.
+fn center_gate(ctx: &Context, host: &HostConfig) -> Result<defer::GateReport, String> {
+    let center = ctx
+        .config
+        .center_ssh
+        .as_deref()
+        .ok_or("fleet.toml has no center_ssh; --defer needs the center wrapper")?;
+    let args = vec!["gate".to_string(), host.name.clone()];
+    let raw = remote::execute_program(center, defer::CENTER_WRAPPER, &args, None, 30)
+        .map_err(|error| format!("center gate failed: {error:?}"))?;
+    if raw.exit_code != 0 {
+        return Err(append_stderr(
+            format!("center gate exited {}", raw.exit_code),
+            &raw.stderr,
+        ));
+    }
+    parse_json::<defer::GateReport>(&raw.stdout)
+        .map_err(|_| "center gate returned an invalid report".to_string())
+}
+
+fn center_submit(ctx: &Context, host: &HostConfig, payload: &str) -> Result<(), String> {
+    let center = ctx
+        .config
+        .center_ssh
+        .as_deref()
+        .ok_or("fleet.toml has no center_ssh; --defer needs the center wrapper")?;
+    let args = vec!["submit".to_string(), host.name.clone()];
+    let raw = remote::execute_program(center, defer::CENTER_WRAPPER, &args, Some(payload), 60)
+        .map_err(|error| format!("center submit failed: {error:?}"))?;
+    if raw.exit_code != 0 {
+        return Err(append_stderr(
+            format!("center submit exited {}", raw.exit_code),
+            &raw.stderr,
+        ));
+    }
+    Ok(())
+}
+
+fn git_commit(dir: &std::path::Path) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("run git rev-parse: {e}"))?;
+    if !output.status.success() {
+        return Err("the expected-state directory is not a git checkout".into());
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !(7..=64).contains(&commit.len())
+        || !commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(format!("git returned an invalid commit {commit:?}"));
+    }
+    Ok(commit)
+}
+
+pub fn apply_deferred(ctx: &Context, hosts: &[HostConfig], create_only: bool, yes: bool) -> i32 {
+    let (prepared, empty) = match read_bundles(ctx, hosts, false) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            return 1;
+        }
+    };
+    for name in &empty {
+        println!("{name}: skipped (no expected-state profiles)");
+    }
+
+    let mut direct: Vec<HostConfig> = Vec::new();
+    let mut deferred: Vec<(&PreparedHost, defer::GateReport, Vec<defer::PendingProfile>)> =
+        Vec::new();
+    let mut failed = false;
+    for prepared_host in &prepared {
+        let host = prepared_host.host;
+        let report = match center_gate(ctx, host) {
+            Ok(report) => report,
+            Err(message) => {
+                println!("{}: gate failed: {message}", host.name);
+                failed = true;
+                continue;
+            }
+        };
+        if report.is_fresh_running() {
+            direct.push(host.clone());
+            continue;
+        }
+        let Some(snapshot) = &report.snapshot else {
+            println!(
+                "{}: no center snapshot; cannot defer without an observed profile baseline",
+                host.name
+            );
+            failed = true;
+            continue;
+        };
+        let local: Vec<(String, String)> = prepared_host
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.yaml.clone()))
+            .collect();
+        let rows = match defer::expected_actions(snapshot, &local) {
+            Ok(rows) => rows,
+            Err(message) => {
+                println!("{}: cannot compare expected state: {message}", host.name);
+                failed = true;
+                continue;
+            }
+        };
+        match defer::comparison_lines(snapshot, &rows) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{}: {line}", host.name);
+                }
+            }
+            Err(message) => {
+                println!("{}: cannot compare expected state: {message}", host.name);
+                failed = true;
+                continue;
+            }
+        }
+        if create_only {
+            let offenders: Vec<&defer::PendingProfile> =
+                rows.iter().filter(|row| row.action == "update").collect();
+            if !offenders.is_empty() {
+                eprintln!(
+                    "gha-fleet: refusing --create-only: every deferred profile must be new; \
+                     nothing was submitted or executed"
+                );
+                for row in offenders {
+                    println!("  {}: {}: update", host.name, row.name);
+                }
+                return 1;
+            }
+        }
+        deferred.push((prepared_host, report, rows));
+    }
+
+    let submissions: Vec<(
+        &PreparedHost,
+        &defer::GateReport,
+        &Vec<defer::PendingProfile>,
+    )> = deferred
+        .iter()
+        .map(|(prepared, report, rows)| (*prepared, report, rows))
+        .collect();
+    let changed: Vec<&(
+        &PreparedHost,
+        &defer::GateReport,
+        &Vec<defer::PendingProfile>,
+    )> = submissions
+        .iter()
+        .filter(|(_, _, rows)| rows.iter().any(|row| row.action != "unchanged"))
+        .collect();
+    if failed {
+        return 1;
+    }
+    if changed.is_empty() && direct.is_empty() {
+        println!("no deferred changes to submit");
+        return 0;
+    }
+    if !changed.is_empty() && !yes {
+        let names: Vec<String> = changed
+            .iter()
+            .map(|(prepared, _, _)| prepared.host.name.clone())
+            .collect();
+        match confirm(ctx, "submit deferred changes for", &names) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("gha-fleet: aborted; nothing was submitted");
+                return 0;
+            }
+            Err(code) => return code,
+        }
+    }
+    let mut code = 0;
+    if !changed.is_empty() {
+        let commit = match git_commit(ctx.expected.root_path()) {
+            Ok(commit) => commit,
+            Err(message) => {
+                eprintln!("gha-fleet: {message}");
+                return 1;
+            }
+        };
+        for (prepared, _report, rows) in &changed {
+            let host = prepared.host;
+            let mut profiles = Vec::new();
+            for row in rows.iter().filter(|row| row.action != "unchanged") {
+                profiles.push(json!({
+                    "name": row.name,
+                    "yaml": row.yaml,
+                    "action": row.action,
+                    "original_sha": row.original_sha,
+                    "new_sha": row.new_sha,
+                }));
+            }
+            if profiles.is_empty() {
+                continue;
+            }
+            let payload = json!({
+                "host": host.name,
+                "commit": commit,
+                "create_only": create_only,
+                "profiles": profiles,
+            })
+            .to_string();
+            match center_submit(ctx, host, &payload) {
+                Ok(()) => {
+                    let count = rows.iter().filter(|row| row.action != "unchanged").count();
+                    println!("{}: submitted {count} profile(s) to the center", host.name);
+                }
+                Err(message) => {
+                    println!("{}: submit failed: {message}", host.name);
+                    code = 1;
+                }
+            }
+        }
+    }
+    if !direct.is_empty() {
+        code = combine_exit(code, apply(ctx, &direct, false, create_only, yes));
+    }
+    code
+}
+
+// ---------------------------------------------------------------------------
+// center-side commands
+
+pub fn gate_command(config: &FleetConfig, host_name: &str) -> i32 {
+    if host_name == "all" {
+        eprintln!("gha-fleet: 'all' is not a gate host; name one configured host");
+        return 2;
+    }
+    let host = match config.hosts.get(host_name) {
+        Some(host) => host,
+        None => {
+            eprintln!("gha-fleet: unknown host {host_name:?} (not in fleet.toml)");
+            return 2;
+        }
+    };
+    match defer::gate_report(config, host) {
+        Ok(report) => {
+            match serde_json::to_string(&report) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("gha-fleet: serialize gate report: {e}");
+                    return 1;
+                }
+            }
+            eprintln!(
+                "{}: state={} run-remaining={}",
+                report.host,
+                report.state,
+                report
+                    .run_remaining_seconds
+                    .map(|seconds| format!("{seconds}s"))
+                    .unwrap_or_else(|| "unknown".into())
+            );
+            if let Some(error) = &report.log_error {
+                eprintln!("gha-fleet: {}: {error}", report.host);
+            }
+            0
+        }
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            1
+        }
+    }
+}
+
+pub fn submit_command(config: &FleetConfig, host_name: &str) -> i32 {
+    let host = match config.hosts.get(host_name) {
+        Some(host) => host,
+        None => {
+            eprintln!("gha-fleet: unknown host {host_name:?} (not in fleet.toml)");
+            return 2;
+        }
+    };
+    if host_name == "all" {
+        eprintln!("gha-fleet: 'all' is not a submittable host");
+        return 2;
+    }
+    let text = match defer::read_submission_stdin() {
+        Ok(text) => text,
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            return 2;
+        }
+    };
+    let payload = match defer::parse_submission(&text) {
+        Ok(payload) => payload,
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            return 2;
+        }
+    };
+    let rows = match defer::submission_rows(config, host, &payload) {
+        Ok(rows) => rows,
+        Err(message) => {
+            eprintln!("gha-fleet: refusing submit for {}: {message}", host.name);
+            return 1;
+        }
+    };
+    let _lock = match defer::lock_host(&config.state_dir, &host.name) {
+        Ok(lock) => lock,
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            return 1;
+        }
+    };
+    let existing = match defer::load_pending(&config.state_dir, &host.name) {
+        Ok(existing) => existing,
+        Err(message) => {
+            eprintln!("gha-fleet: refusing submit: {message}");
+            return 1;
+        }
+    };
+    let merged = match defer::merge_pending(
+        existing,
+        &host.name,
+        &payload.commit,
+        payload.create_only,
+        rows,
+        now_seconds(),
+    ) {
+        Ok(merged) => merged,
+        Err(message) => {
+            eprintln!("gha-fleet: {message}");
+            return 1;
+        }
+    };
+    if let Err(message) = defer::save_pending(&config.state_dir, &merged) {
+        eprintln!("gha-fleet: {message}");
+        return 1;
+    }
+    let summary = json!({
+        "host": merged.host,
+        "profiles": merged.profiles.len(),
+        "status": merged.status.label(),
+    });
+    println!("{summary}");
+    eprintln!(
+        "{}: stored {} pending profile(s) from commit {}",
+        merged.host,
+        merged.profiles.len(),
+        merged.commit
+    );
+    0
+}
+
+pub fn pending_command(config: &FleetConfig, args: &[String]) -> i32 {
+    match args {
+        [] => {
+            for host in config.hosts.values() {
+                match defer::load_pending(&config.state_dir, &host.name) {
+                    Ok(Some(pending)) => println!(
+                        "{}: {}: {} profile(s), submitted {}, last dispatch {}",
+                        host.name,
+                        pending.status.label(),
+                        pending.profiles.len(),
+                        pending.submitted_at,
+                        pending.last_attempt_at.as_deref().unwrap_or("never")
+                    ),
+                    Ok(None) => {}
+                    Err(message) => println!("{}: unreadable pending state: {message}", host.name),
+                }
+            }
+            0
+        }
+        [verb, host_name] if verb == "drop" => {
+            if host_name == "all" || !config.hosts.contains_key(host_name) {
+                eprintln!("gha-fleet: unknown host {host_name:?} (not in fleet.toml)");
+                return 2;
+            }
+            let _lock = match defer::lock_host(&config.state_dir, host_name) {
+                Ok(lock) => lock,
+                Err(message) => {
+                    eprintln!("gha-fleet: {message}");
+                    return 1;
+                }
+            };
+            match defer::remove_pending(&config.state_dir, host_name) {
+                Ok(()) => {
+                    println!("{host_name}: dropped pending state");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("gha-fleet: {message}");
+                    1
+                }
+            }
+        }
+        [host_name] => {
+            if host_name == "all" || !config.hosts.contains_key(host_name) {
+                eprintln!("gha-fleet: unknown host {host_name:?} (not in fleet.toml)");
+                return 2;
+            }
+            match defer::load_pending(&config.state_dir, host_name) {
+                Ok(None) => {
+                    println!("{host_name}: no pending changes");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("gha-fleet: {message}");
+                    1
+                }
+                Ok(Some(pending)) => {
+                    println!(
+                        "{}: {} (commit {}, submitted {}, updated {})",
+                        pending.host,
+                        pending.status.label(),
+                        pending.commit,
+                        pending.submitted_at,
+                        pending.updated_at
+                    );
+                    if let Some(reason) = &pending.blocked_reason {
+                        println!("  blocked: {reason}");
+                    }
+                    if let Some(at) = &pending.last_attempt_at {
+                        println!("  last dispatch: {at}");
+                    }
+                    if let Some(at) = &pending.last_applied_at {
+                        println!("  last applied: {at}");
+                    }
+                    for profile in &pending.profiles {
+                        println!(
+                            "  {}: {} {} -> {}",
+                            profile.name, profile.action, profile.original_sha, profile.new_sha
+                        );
+                    }
+                    if let Some(last) = &pending.last_apply {
+                        println!("  last plan {} at {}", last.plan_id, last.at);
+                        for profile in &last.profiles {
+                            println!(
+                                "    {}: {} {}",
+                                profile.name, profile.action, profile.new_sha
+                            );
+                        }
+                    }
+                    0
+                }
+            }
+        }
+        _ => {
+            eprintln!("gha-fleet: usage: pending [drop] [host]");
+            2
+        }
+    }
 }
 
 fn print_exec_result(result: &ExecResult, apply: bool) {

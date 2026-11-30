@@ -62,6 +62,17 @@ type FleetResult struct {
 	Outcome       string `json:"outcome"`
 	Restart       string `json:"restart"`
 	Message       string `json:"message"`
+	// DiskSHA is the lower-hex sha256 of the stored profile bytes at plan time,
+	// or the literal "absent" when no profile exists on disk. Populated from the
+	// same locked fleetPlanEntry used to compute plan_id so callers can correlate
+	// a result row with the exact disk/input state that produced the plan.
+	// omitempty keeps plan/execute rows without an entry (conflict, error,
+	// adopt, delete) byte-identical to the pre-F1 contract.
+	DiskSHA string `json:"disk_sha,omitempty"`
+	// InputSHA is the lower-hex sha256 of the bundle document bytes that drove
+	// this result row. For conflict/error rows without a bundle document this is
+	// empty. Same stability guarantees as DiskSHA.
+	InputSHA string `json:"input_sha,omitempty"`
 }
 
 type FleetReport struct {
