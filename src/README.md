@@ -51,6 +51,22 @@ loop:
 - Poll defaults to 30 seconds, clamps to a minimum of 10 seconds, with ±20% jitter. Idle timeout defaults to 180 seconds and clamps to a minimum of 60 seconds. Legacy `interval_seconds` is accepted in YAML but does not control new polling.
 - New profiles are always ephemeral. Loop-only checks enforce ephemeral/watch settings; old profiles can still be loaded for read-only diagnosis. A loop-only validation failure records `failed` and its reason, then waits for SIGTERM rather than creating a `RestartSec=5` restart storm. YAML loading, required managed-name validation and state/log-directory errors can still fail startup.
 
+### Repository path placeholder (`{repo}`)
+
+Repository profiles may use the literal, case-sensitive `{repo}` placeholder in `docker.env` values, every `docker.volumes` entry, and `runner.workdir`. At loop launch it is replaced with `ResolveTarget().Repo` (the profile's `repo.name` exactly as written, without case folding). The in-memory profile and the YAML file are not modified. No other placeholder is recognized and there is no escaping: other braces stay literal.
+
+An env value or workdir that contains `{repo}` and, after replacement, starts with `/` and contains no `:` is a **directory value**. Directory values must:
+
+- be clean (`path.Clean` equals the string: no `.`, `..`, `//`, or trailing `/`);
+- use path segments of at most 255 bytes and a total path of at most 4095 bytes;
+- fall under a `docker.volumes` bind mount, using the longest matching container path, whose host part is absolute. The mapped host path must also be clean and meet the same length limits.
+
+Values such as `PATH=/a/{repo}/bin:/usr/bin` (a colon) or `work/{repo}` (relative) are text-only substitutions; the loop does not create directories for them. The launch's `RUNNER_WORKDIR` always comes from `runner.workdir`; a `docker.env.RUNNER_WORKDIR` entry is never used for that final value or its directory classification. A volume host part containing `{repo}` must be absolute, clean, length-limited, and have at least one fixed path segment before the placeholder (`/{repo}:...` is rejected). A volume container part containing `{repo}` must be clean after replacement.
+
+`repo.name` is used verbatim as a path segment only when the profile uses the placeholder: it must match `[A-Za-z0-9._-]{1,100}` and must not be `.` or `..`. Invalid profiles fail to load with the field and reason; names are never rewritten. Organization profiles reject `{repo}` because the job repository is not known when the container starts.
+
+Before a launch, while the host lock is held and before any registration token is requested, the loop creates the required host directories. Env/workdir directories start at the covering volume's host source (or at the fixed prefix before `{repo}` when that source itself contains the placeholder); volume-host directories start at the fixed prefix before `{repo}`. That base must already exist and be a real directory (not a symlink). Missing path segments are created one at a time through an `Openat`/`Mkdirat` fd chain with `O_NOFOLLOW`; a symlink or non-directory on the path is an error. Only segments created by that launch are chowned to the parent's uid/gid and chmodded to the parent's permission bits; existing directories are never changed. A preparation failure prevents token acquisition and `docker run`, is reported in `last_error` as `prepare project directory <host path>: <reason>`, and is retried with the normal backoff. Directory creation is implemented on Linux; other platforms return an explicit error only when such a directory is required.
+
 ### Session deadline admission protection (opt-in, best effort)
 
 `loop.session_deadline_file` is optional. When it is unset, the protection is **not enabled** and the loop behaves exactly as described here. When set, it must point to a local JSON file:

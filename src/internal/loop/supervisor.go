@@ -278,6 +278,16 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		result.state = next
 		return result, checkErr
 	}
+	// Expand {repo} and create only the host directories this launch needs while
+	// still holding the host lock. A failure must happen before a registration
+	// token is requested or a container is committed.
+	expansion, err := p.ExpandRepoPlaceholder()
+	if err != nil {
+		return result, err
+	}
+	if err := config.PrepareProjectDirectories(expansion.Directories); err != nil {
+		return result, err
+	}
 	result.state = state.LoopRegistering
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
@@ -308,9 +318,13 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
 	}
+	launchProfile := p
+	launchProfile.Docker.Env = expansion.Env
+	launchProfile.Docker.Volumes = expansion.Volumes
+	launchProfile.Runner.Workdir = expansion.Workdir
 	spec := dockerpkg.RunSpec{
 		Name: result.containerName, Image: p.Docker.Image, CPUs: p.Docker.CPUs, Memory: p.Docker.Memory,
-		Volumes: p.Docker.Volumes, Env: runnerEnv(p, result.runnerName, registrationToken),
+		Volumes: launchProfile.Docker.Volumes, Env: runnerEnv(launchProfile, result.runnerName, registrationToken),
 		Labels: map[string]string{"io.gha-runner-tui.managed": "true", "io.gha-runner-tui.profile": p.Name, "io.gha-runner-tui.runner": result.runnerName},
 	}
 	if p.Docker.DiskReserveBytes > 0 {
