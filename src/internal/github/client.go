@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"gha-runner-tui/internal/command"
 	"gha-runner-tui/internal/config"
@@ -41,10 +43,31 @@ type Repository struct {
 	Name  string
 }
 
+// Job is one queued workflow job. RunID, RunStatus and RunStartedAt come from
+// the workflow run that owns the job, so callers can prioritise runs without
+// extra API requests. RunStartedAt falls back to the run's created_at when
+// run_started_at is missing, null or zero.
 type Job struct {
-	ID     int64
-	Status string
-	Labels []string
+	ID           int64
+	Status       string
+	Labels       []string
+	RunID        int64
+	RunStatus    string
+	RunStartedAt time.Time
+	// Repository is the repository the job was scanned from, so claim records
+	// can be cleaned up against the loop's queried repository set.
+	Repository Repository
+}
+
+// RunLabel returns the canonical run-<RunID> label for a job whose labels carry
+// exactly one numeric run tag matching RunID's canonical spelling. It returns
+// "" for untagged jobs and for jobs with a mismatched, noncanonical or
+// ambiguous run tag.
+func (j Job) RunLabel() string {
+	if tagged, valid := runTag(j.Labels, j.RunID); !tagged || !valid {
+		return ""
+	}
+	return runLabelPrefix + strconv.FormatInt(j.RunID, 10)
 }
 
 type Client struct {
@@ -210,12 +233,22 @@ func (c Client) DeleteOrgRunner(ctx context.Context, org string, id int64) error
 }
 
 // QueuedJobs returns queued jobs across repos whose labels are a case
-// insensitive subset of the requested labels. A queued job can belong to a
-// pending run, so scan pending as well as queued and in_progress runs. Deduping
-// handles runs that change status between queries. Pagination is not followed.
-// With a host cache the unfiltered per-repository scan is shared by every loop
-// on the host for queueShareTTL; each caller still applies its own labels.
+// insensitive subset of the requested labels, optionally carrying one matching
+// run-<id> tag. A queued job can belong to a pending run, so scan pending as
+// well as queued and in_progress runs. Deduping handles runs that change status
+// between queries. Pagination is not followed. With a host cache the unfiltered
+// per-repository scan is shared by every loop on the host for queueShareTTL;
+// each caller still applies its own labels.
 func (c Client) QueuedJobs(ctx context.Context, repos []Repository, labels []string) ([]Job, error) {
+	candidates, _, err := c.QueuedJobsWithSnapshot(ctx, repos, labels)
+	return candidates, err
+}
+
+// QueuedJobsWithSnapshot is QueuedJobs plus the IDs of every queued job seen in
+// the queried repositories before label filtering, for removing stale claim
+// records. The loop owns candidate ordering. On a scan error both outputs are
+// nil.
+func (c Client) QueuedJobsWithSnapshot(ctx context.Context, repos []Repository, labels []string) ([]Job, map[int64]bool, error) {
 	allowed := map[string]bool{"self-hosted": true}
 	for _, label := range labels {
 		allowed[strings.ToLower(label)] = true
@@ -225,10 +258,11 @@ func (c Client) QueuedJobs(ctx context.Context, repos []Repository, labels []str
 	if c.cache != nil {
 		var err error
 		if token, err = c.resolveToken(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
+	queuedIDs := map[int64]bool{}
 	var out []Job
 	for _, repo := range repos {
 		var (
@@ -241,19 +275,20 @@ func (c Client) QueuedJobs(ctx context.Context, repos []Repository, labels []str
 			jobs, err = c.repoQueuedJobs(ctx, repo)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, job := range jobs {
-			if labelsAllowed(job.Labels, allowed) {
+			queuedIDs[job.ID] = true
+			if jobAllowed(job, allowed) {
 				out = append(out, job)
 			}
 		}
 	}
-	return out, nil
+	return out, queuedIDs, nil
 }
 
 func (c Client) queueKey(token string, repo Repository) string {
-	return c.cache.key(c.baseURL, token, "queued-jobs:"+repo.Owner+"/"+repo.Name)
+	return c.cache.key(c.baseURL, token, "queued-jobs-v2:"+repo.Owner+"/"+repo.Name)
 }
 
 // invalidateQueuedJobs drops the shared queued-job snapshot of repo (all
@@ -277,7 +312,8 @@ func (c Client) invalidateQueuedJobs(ctx context.Context, repo *Repository) {
 }
 
 // repoQueuedJobs returns every queued job of one repository that carries at
-// least one label, once per job ID, without applying a runner label filter.
+// least one label, once per job ID, without applying a runner label filter. Run
+// metadata comes from the runs list the scan already fetches.
 func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, error) {
 	var out []Job
 	seenRuns := map[int64]bool{}
@@ -290,7 +326,10 @@ func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, err
 
 		var runsPayload struct {
 			WorkflowRuns []struct {
-				ID int64 `json:"id"`
+				ID           int64  `json:"id"`
+				Status       string `json:"status"`
+				RunStartedAt string `json:"run_started_at"`
+				CreatedAt    string `json:"created_at"`
 			} `json:"workflow_runs"`
 		}
 		if err := c.requestJSON(ctx, http.MethodGet, runsPath, nil, &runsPayload); err != nil {
@@ -319,23 +358,95 @@ func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, err
 				return nil, err
 			}
 
+			startedAt := parseRunTime(run.RunStartedAt)
+			if startedAt.IsZero() {
+				startedAt = parseRunTime(run.CreatedAt)
+			}
 			for _, job := range jobsPayload.Jobs {
 				if job.Status != "queued" || len(job.Labels) == 0 || seenJobs[job.ID] {
 					continue
 				}
 				seenJobs[job.ID] = true
-				out = append(out, Job{ID: job.ID, Status: job.Status, Labels: job.Labels})
+				out = append(out, Job{
+					ID:           job.ID,
+					Status:       job.Status,
+					Labels:       job.Labels,
+					RunID:        run.ID,
+					RunStatus:    run.Status,
+					RunStartedAt: startedAt,
+					Repository:   repo,
+				})
 			}
 		}
 	}
 	return out, nil
 }
 
-func labelsAllowed(labels []string, allowed map[string]bool) bool {
-	if len(labels) == 0 {
+// parseRunTime accepts an API timestamp and returns its zero value when the
+// field is absent, null or malformed, so callers can fall back.
+func parseRunTime(value string) time.Time {
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
+}
+
+const runLabelPrefix = "run-"
+
+// numericRunSuffix reports whether label is a numeric run-<decimal> tag and
+// returns its decimal digits. Case-insensitive like every other label, matching
+// the ordinary label rules for nonnumeric run-* labels.
+func numericRunSuffix(label string) (string, bool) {
+	if len(label) <= len(runLabelPrefix) || !strings.EqualFold(label[:len(runLabelPrefix)], runLabelPrefix) {
+		return "", false
+	}
+	digits := label[len(runLabelPrefix):]
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return "", false
+		}
+	}
+	return digits, true
+}
+
+// runTag validates the numeric run labels of one job. tagged reports exactly
+// one matching run-<id> label; valid is false for a mismatched id, a
+// noncanonical numeric spelling (for example run-0042 for run 42), more than
+// one numeric tag, an unparseable id, or a numeric tag with no RunID to belong
+// to. GitHub matches the literal label text, so only the exact spelling
+// run-<RunID> emitted by github.run_id can be handed to a job.
+func runTag(labels []string, runID int64) (tagged, valid bool) {
+	valid = true
+	for _, label := range labels {
+		digits, numeric := numericRunSuffix(label)
+		if !numeric {
+			continue
+		}
+		id, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil || tagged || id != runID || runID <= 0 || digits != strconv.FormatInt(id, 10) {
+			return false, false
+		}
+		tagged = true
+	}
+	return tagged, valid
+}
+
+// jobAllowed applies the subset rule to ordinary labels and accepts at most one
+// canonical run-<id> tag that belongs to this job. Numeric run labels never
+// fall back to the profile allowlist, so an explicitly allowlisted malformed
+// numeric label is still rejected.
+func jobAllowed(job Job, allowed map[string]bool) bool {
+	if len(job.Labels) == 0 {
 		return false
 	}
-	for _, label := range labels {
+	if _, valid := runTag(job.Labels, job.RunID); !valid {
+		return false
+	}
+	for _, label := range job.Labels {
+		if _, numeric := numericRunSuffix(label); numeric {
+			continue
+		}
 		if !allowed[strings.ToLower(label)] {
 			return false
 		}

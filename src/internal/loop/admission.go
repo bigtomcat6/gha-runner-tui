@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"gha-runner-tui/internal/config"
+	gh "gha-runner-tui/internal/github"
 	"gha-runner-tui/internal/state"
 )
 
@@ -39,6 +40,32 @@ func (s *Supervisor) admissionCandidates(ids []int64, policy state.AdmissionPoli
 	}
 	s.delayedJobs = next
 	return ready
+}
+
+// admissionCandidatesInOrder applies the delayed-admission gate to ordered job
+// candidates and keeps their priority order, so selection sees exactly the
+// order that sorting established. The ID form stays the source of truth for
+// each job's own grace period.
+func (s *Supervisor) admissionCandidatesInOrder(jobs []gh.Job, policy state.AdmissionPolicy) []gh.Job {
+	ids := make([]int64, 0, len(jobs))
+	for _, job := range jobs {
+		ids = append(ids, job.ID)
+	}
+	ready := s.admissionCandidates(ids, policy)
+	if len(ready) == len(ids) {
+		return jobs
+	}
+	allowed := make(map[int64]bool, len(ready))
+	for _, id := range ready {
+		allowed[id] = true
+	}
+	out := make([]gh.Job, 0, len(ready))
+	for _, job := range jobs {
+		if allowed[job.ID] {
+			out = append(out, job)
+		}
+	}
+	return out
 }
 
 // Recheck after lock acquisition and registration-token retrieval, so a CLI

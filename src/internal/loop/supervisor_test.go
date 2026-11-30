@@ -95,8 +95,10 @@ func cycleSupervisor(t *testing.T, srv *httptest.Server, r command.Runner) *Supe
 	t.Helper()
 	t.Setenv("TEST_CYCLE_TOKEN", "fake-cycle-token")
 	return &Supervisor{Docker: dockerpkg.NewClient(r), GitHub: gh.NewClient(srv.URL, "TEST_CYCLE_TOKEN", "", nil, srv.Client()),
-		TryLock: func() (func() error, bool, error) { return func() error { return nil }, true, nil },
-		Jitter:  func(d time.Duration) time.Duration { return d },
+		// Test-local claim dir: the production default lives under /run.
+		RunClaimsDir: filepath.Join(t.TempDir(), "run-claims"),
+		TryLock:      func() (func() error, bool, error) { return func() error { return nil }, true, nil },
+		Jitter:       func(d time.Duration) time.Duration { return d },
 	}
 }
 
