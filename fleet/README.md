@@ -1,8 +1,10 @@
 # gha-fleet
 
-The Rust center CLI for fleet-managed `gha-runner-tui` profiles. It does not
-parse profile YAML and does not keep a daemon; it invokes the node CLI over
-SSH and relies on the node for validation, locking and writes.
+The Rust center CLI for fleet-managed `gha-runner-tui` profiles. CLI commands
+invoke the node over SSH; `serve` is the center daemon that collects snapshots
+and dispatches deferred apply through api-exec. The center does not parse
+profile YAML for normal SSH flows, and relies on the node for validation,
+locking and writes.
 
 ## Build and test
 
@@ -33,6 +35,10 @@ each document ending in a newline, at most 1 MiB.
 
 ```toml
 state_dir = "/var/lib/gha-fleet"
+# Optional: the Mac uses this SSH destination for `apply --defer`.
+center_ssh = "tokyo-s2"
+# Optional: the controller journal read by `gha-fleet gate`.
+controller_unit = "instabox-controller-live-20261117.service"
 
 [hosts.s1]
 ssh = "instabox-s1"
@@ -61,19 +67,41 @@ host. Runtime and adopt `--match` values are limited to
   `"status"`. `--cached` reads `<state_dir>/snapshots/<host>.json` written by
   `serve` (T4); no snapshot is reported as such, with a stale marker after
   three actual serve periods (the default 300-second interval makes that 900
-  seconds).
+  seconds). It also prints the host's pending summary (count, submit time,
+  `pending`/`blocked` with a redacted reason, last dispatch). Neither the JSON
+  nor the text form includes pending YAML.
 - `plan [--prune]` — dry-run `apply` per host; prints actions and the opaque
   node `plan_id`. Hosts without expected-state files are skipped. An empty or
   missing directory plus `--prune` refuses the whole run because an empty
   bundle would delete every fleet profile on the node.
-- `apply [--prune] [--create-only] [--yes]` — previews every host, prints all
+- `apply [--prune] [--create-only] [--defer] [--yes]` — previews every host, prints all
   plans, asks once for confirmation, then executes only hosts whose preview was
   accepted and had changes, passing the exact preview `plan_id` and reusing the
   same in-memory bundle and flags. Without a terminal and without `--yes` it
   exits 2 before executing. `--create-only` refuses the whole run (exit 1, no
   execute) unless every previewed action is `create` or `unchanged`, and lists
   the offending host/profile/action pairs. It cannot be combined with `--prune`
+  (argument error, exit 2). `--defer` cannot be combined with `--prune` either
   (argument error, exit 2).
+- `apply --defer` requires exactly one explicit `--host HOST` (not omitted, not
+  `all`). It asks the center wrapper for a fresh controller-log gate.
+  Only `state=running` with `run-remaining` at least 20 minutes takes the
+  existing direct plan/confirm/apply path. Every other state stays deferred and
+  never opens SSH to the node: the center profile hashes are compared with the
+  expected-state directory, new/changed profiles are printed with the last
+  observation time, and (after confirmation or `--yes`) only those documents
+  plus the host, git commit, expected action and old/new sha256 are submitted to
+  `gha-fleet submit <host>`. No snapshot means exit 1. `--create-only` refuses
+  a deferred update before submitting anything.
+- `gate HOST` — center-only. Reads the last two minutes of the controller
+  journal, returns JSON with `state`, `run_remaining_seconds`, and the
+  `snapshots/<host>.profiles.json` hashes (never YAML).
+- `submit HOST` — center-only. Reads at most 1 MiB of UTF-8 JSON from stdin,
+  validates every claimed document/digest against the snapshot, merges rows by
+  name into `pending/<host>.json`, and records the D commit and submit time.
+- `pending [HOST | drop HOST]` — center-only. Lists, details (names/actions/
+  digests only) or drops pending state. A `blocked` pending is never retried;
+  submit again or drop it.
 - `adopt --match GLOB [--owner fleet|local] [--yes]` — same preview/execute
   flow for ownership-only changes. Previews are `adopt --dry-run`; execution
   uses the preview plan id. It never triggers a restart.
@@ -155,10 +183,88 @@ through fake-ssh center flows. The default path is used when `GOLDEN_DIR` is
 unset; either path must exist, and the test fails when it is missing instead of
 skipping.
 
+## Deferred apply
+
+`serve` collects a second, separate hash file on every awake round:
+`<state_dir>/snapshots/<host>.profiles.json` (`observed_at` plus
+`{name, sha256}` only). It is replaced only by an exit-0 export with
+`complete=true`, no errors and only fleet-owned profiles; the hash is over the
+raw decoded `yaml` bytes, not normalized or re-encoded. A failed or incomplete
+export leaves the previous hash file untouched.
+
+Submissions are untrusted. The center validates only the top-level YAML facts it
+must trust (one document with no extra `---`/`...` delimiter, no duplicate
+top-level keys, no `delete`/`prune`, exactly one matching `name`,
+`managed_by: fleet`). Nested repository, label, resource and path mappings and
+flow scalars are left to the node's YAML decoder and preserved byte-for-byte;
+the scan never echoes submitted YAML in an error. It recomputes the sha256,
+checks `create`/`update` against the stored snapshot and rejects payloads for
+unknown or unsafe hosts. Pending is stored per host in `pending/<host>.json`;
+same-name rows replace old rows and a re-submit updates the submit time. A
+persisted or merged queue is capped below the 32 MiB service memory limit
+(8 MiB) and is refused before it is read, parsed again or written; an oversized
+result leaves the previous queue intact.
+Submit input itself is capped at 1 MiB. Submit, drop and dispatch hold an
+exclusive per-host lock and use atomic replace with file, rename, directory and
+parent-directory fsync before a mutating request may be sent.
+
+Dispatch is deliberately narrow. A pending file is processed only in the same
+`serve` process that first observed the host asleep and then produced a fresh
+`status` plus a fresh complete export in one round. Startup with an already-awake
+host, or an `unknown`/`unreachable` to `ok` transition, never dispatches. One
+observed wake causes at most one attempt. The center checks the strict machine
+GET immediately before each api-exec, and `serve` rechecks it after status and
+before the separate export exec, so a host that sleeps between the two phases
+never receives the export. A bundle whose aggregate stdin exceeds 1 MiB is
+blocked before any exec. The center accepts only a one-to-one dry-run row set
+with a valid `plan_id`, `phase=plan`, `complete=false`, exit 0, no
+conflicts/errors, and exact action/`disk_sha`/`input_sha` correlation.
+`unchanged` rows are accepted only when both disk and input hashes equal the
+desired new hash. If an unchanged subset remains, the center removes those rows
+and runs a second dry-run, then binds that second plan id to the identical
+filtered stdin for `--expect-plan`. A failed filtered dry-run is logged after
+sanitizing the API detail, while the persisted block reason stays a fixed
+category.
+
+`apply --defer` requires exactly one explicit `--host HOST` (not `all`). After
+the confirmation prompt it rereads the controller gate for every host still
+scheduled for submission; if a host has become eligible for the direct path it
+aborts without enqueueing. The direct path requires an eligible controller
+gate immediately before preview and again after confirmation, before execute.
+If it closes, the command stops without enqueueing.
+
+The center persists an `in_flight` marker before the mutating exec. An unknown
+execute result, exit 1/2/3, invalid reply, CRLF/UTF-8/truncation problem or a
+crash leaves the host `blocked`; it is never retried. A later submit or an
+explicit drop is the only way out. `blocked` reasons are fixed categories and
+never include YAML or node output.
+
+## Center wrapper and least privilege
+
+`deploy/gha-fleet-wrapper` is the repository template for
+`/usr/local/bin/gha-fleet` on the center. It accepts only:
+
+```
+status --cached
+gate <host>
+submit <host>
+pending [<host> | drop <host>]
+```
+
+All other arguments, flags, host shapes, executable paths and environment
+variables are rejected. It always runs the binary with
+`--dir /etc/gha-fleet` under `env -i`, a fixed `PATH`, `umask 077` and `cd /`.
+`gate` runs as root because the controller journal requires journal access;
+`submit`, `pending` and `status --cached` run as the unprivileged `gha-fleet`
+state owner. `submit` pipes at most 1 MiB + 1 byte to the validator, which
+rejects the oversized document. Deployment must install the template with
+`@SUDO@` and `@BIN@` replaced and add the narrow sudoers rules documented in
+the script. Credential files and paths are unchanged.
+
 ## Service unit template
 
 `deploy/gha-fleet.service` is a repository-only systemd template for the
-read-only `serve` snapshot collector on the center host. Nothing in the build,
+`serve` collector/dispatcher on the center host. Nothing in the build,
 tests or CI installs it, and no gha-fleet command writes it to
 `/etc/systemd/system`; installation is part of the separately authorized T4
 deployment.
@@ -202,11 +308,12 @@ bound the loop; `StateDirectory` also makes the state directory writable under
 | Path | Owner:group | Mode | Purpose |
 |---|---|---|---|
 | `/opt/gha-fleet/@SHA@/gha-fleet` | `root:root` | `0755` | Static release binary; parent directories are also root-owned and traversable. |
+| `/usr/local/bin/gha-fleet` | `root:root` | `0755` | Installed copy of `deploy/gha-fleet-wrapper` after replacing `@SUDO@` and `@BIN@`; fixed command and privilege whitelist. |
 | `/etc/systemd/system/gha-fleet.service` | `root:root` | `0644` | Installed copy of this template after replacing `@SHA@`. |
 | `/etc/gha-fleet` | `root:gha-fleet` | `0750` | Config directory; no `hosts/` subtree is needed. |
 | `/etc/gha-fleet/fleet.toml` | `root:gha-fleet` | `0640` | Shared host config; `state_dir` must be `/var/lib/gha-fleet`. |
 | `/etc/gha-fleet/instabox.env` | `gha-fleet:gha-fleet` | `0600` | Required key material, created by the operator once deployment is authorized. |
-| `/var/lib/gha-fleet` | `gha-fleet:gha-fleet` | `0700` | `serve.lock` and `snapshots/<host>.json`; created by `StateDirectory`. |
+| `/var/lib/gha-fleet` | `gha-fleet:gha-fleet` | `0700` | `serve.lock`, `snapshots/`, `pending/`; created by `StateDirectory`. |
 
 Runtime files under the state directory inherit `UMask=0077` and are normally
 `0600`. Because the directory is `0700`, run `status --cached` as gha-fleet

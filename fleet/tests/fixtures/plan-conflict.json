@@ -9,7 +9,9 @@
       "restart_needed": false,
       "outcome": "planned",
       "restart": "none",
-      "message": "profile is owned by local; adopt it to fleet first"
+      "message": "profile is owned by local; adopt it to fleet first",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "b-unchanged",
@@ -17,7 +19,9 @@
       "restart_needed": false,
       "outcome": "planned",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     }
   ]
 }

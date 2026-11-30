@@ -128,6 +128,31 @@ pub fn execute(
     remote_args: &[String],
     stdin: Option<&str>,
 ) -> Result<RawReply, RemoteError> {
+    let mut words = vec!["sudo".to_string(), "-n".to_string(), shell_quote(&host.cli)];
+    words.extend(remote_args.iter().map(|arg| shell_quote(arg)));
+    execute_ssh(&host.ssh, &words, stdin, host.timeout_seconds)
+}
+
+/// Run a fixed remote program without sudo. The center wrapper uses this; no
+/// path or flag comes from a submission.
+pub fn execute_program(
+    target: &str,
+    program: &str,
+    args: &[String],
+    stdin: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<RawReply, RemoteError> {
+    let mut words = vec![shell_quote(program)];
+    words.extend(args.iter().map(|arg| shell_quote(arg)));
+    execute_ssh(target, &words, stdin, timeout_seconds)
+}
+
+fn execute_ssh(
+    target: &str,
+    remote_argv: &[String],
+    stdin: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<RawReply, RemoteError> {
     let client_log = SshClientLog::create()
         .map_err(|e| RemoteError::Spawn(format!("create ssh client log: {e}")))?;
     let mut command = Command::new("ssh");
@@ -145,19 +170,16 @@ pub fn execute(
         .arg("-o")
         .arg(format!("ConnectTimeout={CONNECT_TIMEOUT_SECONDS}"))
         .arg("--")
-        .arg(&host.ssh)
-        .arg("sudo")
-        .arg("-n")
-        .arg(shell_quote(&host.cli));
-    for arg in remote_args {
-        command.arg(shell_quote(arg));
+        .arg(target);
+    for word in remote_argv {
+        command.arg(word);
     }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let deadline = Instant::now() + Duration::from_secs(host.timeout_seconds);
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
     let mut child = command
         .spawn()
         .map_err(|e| RemoteError::Spawn(format!("spawn ssh: {e}")))?;
@@ -185,7 +207,7 @@ pub fn execute(
         status.map_err(|e| RemoteError::Wait(format!("communicate with ssh: {e}")))?
     else {
         return Err(RemoteError::Timeout {
-            seconds: host.timeout_seconds,
+            seconds: timeout_seconds,
             stderr: stderr_text,
         });
     };

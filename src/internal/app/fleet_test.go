@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -212,6 +214,13 @@ func fleetNames(results []FleetResult) map[string]FleetResult {
 	return m
 }
 
+// independentSHA recomputes the documented lower-hex sha256 without calling
+// production helpers, so a shared implementation bug cannot make the test pass.
+func independentSHA(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
 func TestExportCompleteAndIncomplete(t *testing.T) {
 	h := newFleetHarness(t)
 	h.writeProfile("p1", h.profileRaw("p1"))
@@ -291,6 +300,110 @@ func TestApplyPlanMixedAndGoldenPlanShape(t *testing.T) {
 	}
 }
 
+// TestApplyDryRunReportsDiskAndInputSHA verifies the F1 additive contract:
+// every apply --dry-run --json result row carries disk_sha and input_sha taken
+// from the same locked fleetPlanEntry used to compute plan_id. disk_sha is the
+// lower-hex sha256 of the stored profile bytes (literal "absent" when missing),
+// and input_sha is the lower-hex sha256 of the exact bundle document bytes that
+// produced the row. Both must match byte-for-byte against the real files so the
+// center can correlate a deferred-apply decision with the node's exact state.
+func TestApplyDryRunReportsDiskAndInputSHA(t *testing.T) {
+	h := newFleetHarness(t)
+	// create: no disk file, input differs from any stored bytes.
+	// update: disk exists with old content, input is a new bundle doc.
+	// unchanged: disk and input are byte-identical.
+	createRaw := h.profileRaw("sha-create")
+	updateStored := strings.Replace(h.profileRaw("sha-update"), "image:test", "image:old", 1)
+	updateInput := h.profileRaw("sha-update")
+	unchangedRaw := h.profileRaw("sha-unchanged")
+	h.writeProfile("sha-update", updateStored)
+	h.writeProfile("sha-unchanged", unchangedRaw)
+	h.writeUnit("sha-create", fleetUnit{loadState: "not-found"})
+	h.writeUnit("sha-update", fleetUnit{loadState: "loaded"})
+	h.writeUnit("sha-unchanged", fleetUnit{loadState: "loaded"})
+	bundle := []byte(createRaw + "---\n" + updateInput + "---\n" + unchangedRaw)
+	report, err := h.manager.Apply(context.Background(), ApplyInput{Bundle: bundle, Owner: config.ManagedByFleet, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Phase != FleetPhasePlan || report.PlanID == "" || report.Complete {
+		t.Fatalf("plan=%+v", report)
+	}
+	got := fleetNames(report.Results)
+	wantCreateDisk := "absent"
+	wantCreateInput := independentSHA(createRaw)
+	wantUpdateDisk := independentSHA(updateStored)
+	wantUpdateInput := independentSHA(updateInput)
+	wantUnchangedDisk := independentSHA(unchangedRaw)
+	wantUnchangedInput := independentSHA(unchangedRaw)
+	checks := map[string]struct {
+		action   string
+		diskSHA  string
+		inputSHA string
+	}{
+		"sha-create":    {FleetActionCreate, wantCreateDisk, wantCreateInput},
+		"sha-update":    {FleetActionUpdate, wantUpdateDisk, wantUpdateInput},
+		"sha-unchanged": {FleetActionUnchanged, wantUnchangedDisk, wantUnchangedInput},
+	}
+	for name, w := range checks {
+		r, ok := got[name]
+		if !ok {
+			t.Fatalf("%s missing from results: %+v", name, report.Results)
+		}
+		if r.Action != w.action {
+			t.Fatalf("%s action=%s want=%s", name, r.Action, w.action)
+		}
+		if r.DiskSHA != w.diskSHA {
+			t.Fatalf("%s disk_sha=%q want=%q", name, r.DiskSHA, w.diskSHA)
+		}
+		if r.InputSHA != w.inputSHA {
+			t.Fatalf("%s input_sha=%q want=%q", name, r.InputSHA, w.inputSHA)
+		}
+	}
+	// The wire shape must carry these keys. Marshaling the report also catches
+	// a wrong json tag or a missing omitempty update on non-target rows.
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Results []map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatalf("wire decode: %v (%s)", err, data)
+	}
+	for _, row := range wire.Results {
+		name, _ := row["name"].(string)
+		w, ok := checks[name]
+		if !ok {
+			continue
+		}
+		if row["disk_sha"] != w.diskSHA || row["input_sha"] != w.inputSHA {
+			t.Fatalf("%s wire row=%v want disk_sha=%q input_sha=%q", name, row, w.diskSHA, w.inputSHA)
+		}
+	}
+	// Conflict rows without a bundle document must not fabricate hashes.
+	conflictRaw := h.profileRaw("sha-conflict")
+	h.writeProfile("sha-conflict", conflictRaw)
+	h.writeUnit("sha-conflict", fleetUnit{loadState: "loaded", config: "/etc/other.yaml"})
+	conflictBundle := []byte(conflictRaw)
+	conflict, err := h.manager.Apply(context.Background(), ApplyInput{Bundle: conflictBundle, Owner: config.ManagedByFleet, DryRun: true})
+	if !errors.Is(err, ErrFleetRejected) {
+		t.Fatalf("expected rejection, got err=%v report=%+v", err, conflict)
+	}
+	if len(conflict.Results) == 0 {
+		t.Fatalf("conflict had no results")
+	}
+	for _, r := range conflict.Results {
+		if r.Action != FleetActionConflict && r.Action != FleetActionError {
+			continue
+		}
+		if r.DiskSHA != "" || r.InputSHA != "" {
+			t.Fatalf("conflict row %s carried hashes: disk_sha=%q input_sha=%q", r.Name, r.DiskSHA, r.InputSHA)
+		}
+	}
+}
+
 func TestApplyExecuteOkAndSecondRunUnchanged(t *testing.T) {
 	h := newFleetHarness(t)
 	h.writeProfile("p-update", strings.Replace(h.profileRaw("p-update"), "image:test", "image:old", 1))
@@ -311,6 +424,11 @@ func TestApplyExecuteOkAndSecondRunUnchanged(t *testing.T) {
 	for _, r := range report.Results {
 		if r.Outcome != FleetOutcomeDone {
 			t.Fatalf("%+v", report.Results)
+		}
+		// F1 adds hashes only to plan/dry-run rows; direct execution keeps its
+		// historical result shape so existing callers are not surprised.
+		if r.DiskSHA != "" || r.InputSHA != "" {
+			t.Fatalf("direct execute row carried plan hashes: %+v", r)
 		}
 	}
 	if !reflect.DeepEqual(h.systemd.calls, []string{

@@ -44,6 +44,14 @@ pub struct PlanResult {
     pub restart: String,
     #[serde(default)]
     pub message: String,
+    /// Lower-hex sha256 of the node's stored profile file, or `absent`.
+    /// Missing on older nodes; deferred apply treats that as an unusable reply.
+    #[serde(default)]
+    pub disk_sha: Option<String>,
+    /// Lower-hex sha256 of the exact bundle document bytes that produced this
+    /// row. Empty on rows that have no input document.
+    #[serde(default)]
+    pub input_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +264,10 @@ mod tests {
                     outcome: "planned".into(),
                     restart: "none".into(),
                     message: String::new(),
+                    disk_sha: Some("absent".into()),
+                    input_sha: Some(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ),
                 },
                 PlanResult {
                     name: "b".into(),
@@ -264,6 +276,12 @@ mod tests {
                     outcome: "planned".into(),
                     restart: "none".into(),
                     message: String::new(),
+                    disk_sha: Some(
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    ),
+                    input_sha: Some(
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    ),
                 },
             ],
         };

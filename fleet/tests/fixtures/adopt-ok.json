@@ -9,7 +9,9 @@
       "restart_needed": false,
       "outcome": "done",
       "restart": "none",
-      "message": "unit not installed"
+      "message": "unit not installed",
+      "disk_sha": null,
+      "input_sha": null
     },
     {
       "name": "beta",
@@ -17,7 +19,9 @@
       "restart_needed": false,
       "outcome": "done",
       "restart": "none",
-      "message": ""
+      "message": "",
+      "disk_sha": null,
+      "input_sha": null
     }
   ]
 }

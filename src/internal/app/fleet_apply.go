@@ -34,6 +34,15 @@ func (t fleetTarget) result(action string) FleetResult {
 	return FleetResult{Name: t.entry.Name, Action: action, RestartNeeded: t.entry.RestartNeeded, Outcome: FleetOutcomePlanned, Restart: FleetRestartNone, Message: t.entry.Message}
 }
 
+// planResult is the dry-run/plan-phase row. It carries the same disk_sha and
+// input_sha as the locked plan entry used to compute plan_id; execution rows
+// deliberately keep the historical shape.
+func (t fleetTarget) planResult(action string) FleetResult {
+	r := t.result(action)
+	r.DiskSHA, r.InputSHA = t.entry.DiskSHA, t.entry.InputSHA
+	return r
+}
+
 func (m RunnerManager) Apply(ctx context.Context, input ApplyInput) (FleetReport, error) {
 	cfg, err := config.LoadGlobalConfig(m.ConfigPath)
 	if err != nil {
@@ -155,7 +164,7 @@ func (m RunnerManager) Apply(ctx context.Context, input ApplyInput) (FleetReport
 		sort.Slice(targets, func(i, j int) bool { return targets[i].entry.Name < targets[j].entry.Name })
 		report.Results = append([]FleetResult{}, results...)
 		for _, t := range targets {
-			report.Results = append(report.Results, t.result(t.entry.Action))
+			report.Results = append(report.Results, t.planResult(t.entry.Action))
 		}
 		sort.SliceStable(report.Results, func(i, j int) bool { return report.Results[i].Name < report.Results[j].Name })
 		planID, err := fleetPlanID(fleetPlanIdentity{Operation: applyOperation(input.Prune), Owner: owner, Prune: input.Prune, NoStart: input.NoStart, Targets: entriesOf(targets)})
