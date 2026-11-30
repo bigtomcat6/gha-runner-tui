@@ -386,9 +386,34 @@ pub(crate) fn write_json_atomic(
     file_name: &str,
     value: &impl serde::Serialize,
 ) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let mut bytes = serde_json::to_vec(value).map_err(|e| format!("serialize {file_name}: {e}"))?;
     bytes.push(b'\n');
+    write_bytes_atomic(dir, file_name, &bytes)
+}
+
+/// Strict atomic replace used by pending state. A successful return means the
+/// bytes, the rename and both affected directory entries have been fsynced.
+pub(crate) fn write_bytes_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    // Always fsync the parent directory, even when it already existed. A
+    // concurrent creator may have raced with us and left the new directory
+    // un-durable; without this sync a crash between the child rename and the
+    // next round could lose the entry. The cost is one extra syscall per write
+    // and it keeps pending state strictly durable before any mutating POST.
+    if let Some(parent) = dir.parent().filter(|path| !path.as_os_str().is_empty()) {
+        let parent_file = fs::File::open(parent)
+            .map_err(|e| format!("open {} for fsync: {e}", parent.display()))?;
+        parent_file
+            .sync_all()
+            .map_err(|e| format!("fsync {}: {e}", parent.display()))?;
+    }
+    {
+        let dir_file =
+            fs::File::open(dir).map_err(|e| format!("open {} for fsync: {e}", dir.display()))?;
+        dir_file
+            .sync_all()
+            .map_err(|e| format!("fsync {}: {e}", dir.display()))?;
+    }
     let (temp_path, mut file) = loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_path = dir.join(format!(
@@ -412,7 +437,7 @@ pub(crate) fn write_json_atomic(
             }
         }
     };
-    let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     if let Err(e) = result {
         let _ = fs::remove_file(&temp_path);
@@ -425,11 +450,14 @@ pub(crate) fn write_json_atomic(
         let _ = fs::remove_file(&temp_path);
         return Err(format!("rename {}: {e}", dir.join(file_name).display()));
     }
-    // Make the rename durable too. A best-effort directory sync is enough for
-    // callers that cannot proceed after a machine crash anyway.
-    if let Ok(dir_file) = fs::File::open(dir) {
-        let _ = dir_file.sync_all();
-    }
+    // Make the rename durable. This second fsync covers the case where the
+    // directory existed before we entered but another writer created a sibling
+    // staging file in the same window; both renames need to survive a crash.
+    let dir_file =
+        fs::File::open(dir).map_err(|e| format!("reopen {} for fsync: {e}", dir.display()))?;
+    dir_file
+        .sync_all()
+        .map_err(|e| format!("fsync {} after rename: {e}", dir.display()))?;
     Ok(())
 }
 

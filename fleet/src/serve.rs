@@ -217,29 +217,48 @@ fn run_host<D: RoundDeps, F: FnMut(&RoundOutcome)>(
     };
 
     if gate_open {
-        match deps.exec(host, &export_command(host), host.timeout_seconds) {
-            Ok(reply) => match classify_export(&reply) {
-                Ok(profiles) => {
-                    let observed_at = format_rfc3339(deps.now());
-                    let snapshot = ProfilesSnapshot {
-                        observed_at,
-                        profiles,
-                    };
-                    match state::write_profiles_snapshot(&config.state_dir, &host.name, &snapshot) {
-                        Ok(()) => outcome.export_fresh = true,
-                        Err(message) => {
-                            outcome.write_error = Some(format!(
-                                "write profiles snapshot for {}: {message}",
-                                host.name
-                            ));
+        // Status and export are separate SSH phases and the machine can fall
+        // asleep between them. Re-run the strict gate before the export POST;
+        // a non-running answer must suppress the exec entirely.
+        let export_gate = deps.gate(host);
+        if matches!(export_gate, GateOutcome::Open) {
+            match deps.exec(host, &export_command(host), host.timeout_seconds) {
+                Ok(reply) => match classify_export(&reply) {
+                    Ok(profiles) => {
+                        let observed_at = format_rfc3339(deps.now());
+                        let snapshot = ProfilesSnapshot {
+                            observed_at,
+                            profiles,
+                        };
+                        match state::write_profiles_snapshot(
+                            &config.state_dir,
+                            &host.name,
+                            &snapshot,
+                        ) {
+                            Ok(()) => outcome.export_fresh = true,
+                            Err(message) => {
+                                outcome.write_error = Some(format!(
+                                    "write profiles snapshot for {}: {message}",
+                                    host.name
+                                ));
+                            }
                         }
                     }
+                    Err(reason) => outcome.export_error = Some(reason.to_string()),
+                },
+                Err(message) => {
+                    // API non-200 envelopes are already sanitized by
+                    // `api::exec`; sanitize again here because a transport
+                    // error or a test double can also reach this path.
+                    outcome.export_error = Some(format!(
+                        "the export request failed: {}",
+                        api::sanitize_log_detail(host, &message)
+                    ));
                 }
-                Err(reason) => outcome.export_error = Some(reason.to_string()),
-            },
-            Err(_) => {
-                outcome.export_error = Some("the export request failed".into());
             }
+        } else {
+            outcome.export_error =
+                Some("the host was not running at the export check; export skipped".into());
         }
     }
 
@@ -845,7 +864,7 @@ instabox_api_key_env = "S1_KEY"
     fn successful_round_writes_last_ok_and_attempt() {
         let dir = temp_dir("ok");
         let config = config(&dir);
-        let deps = FakeDeps::new(vec![GateOutcome::Open], vec![ok_reply()]);
+        let deps = FakeDeps::new(vec![GateOutcome::Open, GateOutcome::Open], vec![ok_reply()]);
         let outcomes = run_round(&config, &deps);
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].reachability, Reachability::Ok);
@@ -859,6 +878,28 @@ instabox_api_key_env = "S1_KEY"
         let attempt = snapshot.last_attempt.unwrap();
         assert_eq!(attempt.reachability, "ok");
         assert_eq!(attempt.error, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_is_skipped_when_the_gate_closes_after_status() {
+        let dir = temp_dir("export-gate");
+        let config = config(&dir);
+        let deps = FakeDeps::new(
+            vec![
+                GateOutcome::Open,
+                GateOutcome::Asleep("asleep(sleeping)".into()),
+            ],
+            vec![ok_reply()],
+        );
+        let outcomes = run_round(&config, &deps);
+        assert!(outcomes[0].fresh, "the status reply itself was valid");
+        assert!(!outcomes[0].export_fresh);
+        assert_eq!(*deps.gate_calls.borrow(), 2);
+        assert_eq!(*deps.exec_calls.borrow(), 1, "only the status exec may run");
+        let error = outcomes[0].export_error.as_deref().unwrap_or("");
+        assert!(error.contains("not running"), "{error}");
+        assert!(!config.state_dir.join("snapshots/s1.profiles.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -895,7 +936,7 @@ instabox_api_key_env = "S1_KEY"
         fs::write(&path, "not a snapshot").unwrap();
 
         let deps = FakeDeps::new(
-            vec![GateOutcome::Open],
+            vec![GateOutcome::Open, GateOutcome::Open],
             vec![Err("instabox exec request failed".into())],
         );
         let outcomes = run_round(&config, &deps);
@@ -908,7 +949,7 @@ instabox_api_key_env = "S1_KEY"
         assert!(error.contains("did not write"), "{error}");
 
         // A later success is authoritative and replaces the unreadable file.
-        let success = FakeDeps::new(vec![GateOutcome::Open], vec![ok_reply()]);
+        let success = FakeDeps::new(vec![GateOutcome::Open, GateOutcome::Open], vec![ok_reply()]);
         let outcomes = run_round(&config, &success);
         assert!(outcomes[0].fresh);
         let snapshot = state::load_snapshot(&config.state_dir, "s1")
@@ -981,7 +1022,7 @@ instabox_api_key_env = "S1_KEY"
         for (tag, reply) in cases {
             let dir = temp_dir(tag);
             let config = config(&dir);
-            let first = FakeDeps::new(vec![GateOutcome::Open], vec![ok_reply()]);
+            let first = FakeDeps::new(vec![GateOutcome::Open, GateOutcome::Open], vec![ok_reply()]);
             run_round(&config, &first);
             let good = state::load_snapshot(&config.state_dir, "s1")
                 .unwrap()
@@ -989,7 +1030,7 @@ instabox_api_key_env = "S1_KEY"
                 .last_ok
                 .unwrap();
 
-            let deps = FakeDeps::new(vec![GateOutcome::Open], vec![reply]);
+            let deps = FakeDeps::new(vec![GateOutcome::Open, GateOutcome::Open], vec![reply]);
             let outcomes = run_round(&config, &deps);
             assert!(!outcomes[0].fresh, "{tag}");
             assert!(outcomes[0].reachability.is_unknown(), "{tag}");
@@ -1044,7 +1085,7 @@ instabox_api_key_env = "S1_KEY"
         // the first round's snapshot and keep its `last_ok` on failure.
         let dir = temp_dir("rounds");
         let config = config(&dir);
-        let first = FakeDeps::new(vec![GateOutcome::Open], vec![ok_reply()]);
+        let first = FakeDeps::new(vec![GateOutcome::Open, GateOutcome::Open], vec![ok_reply()]);
         let second = FakeDeps::new(vec![GateOutcome::Asleep("asleep(sleeping)".into())], vec![]);
         run_round(&config, &first);
         let outcomes = run_round(&config, &second);
@@ -1148,7 +1189,7 @@ instabox_api_key_env = "S1_KEY"
         };
         state::write_profiles_snapshot(&config.state_dir, "s1", &previous).unwrap();
         let deps = FakeDeps::new(
-            vec![GateOutcome::Open],
+            vec![GateOutcome::Open, GateOutcome::Open],
             vec![
                 ok_reply(),
                 Ok(api::ExecReply {

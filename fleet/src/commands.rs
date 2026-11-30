@@ -673,8 +673,33 @@ fn preview_remote_result(error: RemoteError) -> PlanPreview {
     }
 }
 
-fn plan_preview(ctx: &Context, host: &HostConfig, bundle: &str, prune: bool) -> PlanPreview {
-    let (access, gate_message) = access(ctx, host);
+fn apply_access(ctx: &Context, host: &HostConfig, check_center: bool) -> (Access, Option<String>) {
+    let result = access(ctx, host);
+    if result.0 != Access::Open || !check_center {
+        return result;
+    }
+    // The legacy API check can take time; the controller must have the last
+    // word immediately before node SSH, not before another network request.
+    match center_gate(ctx, host) {
+        Ok(report) if report.is_fresh_running() => result,
+        Ok(_) => (
+            Access::Asleep,
+            Some(
+                "no longer eligible for direct apply; nothing was queued; rerun the command".into(),
+            ),
+        ),
+        Err(message) => (Access::Error, Some(message)),
+    }
+}
+
+fn plan_preview(
+    ctx: &Context,
+    host: &HostConfig,
+    bundle: &str,
+    prune: bool,
+    check_center: bool,
+) -> PlanPreview {
+    let (access, gate_message) = apply_access(ctx, host, check_center);
     if access == Access::Asleep {
         return PlanPreview::Asleep(gate_message.unwrap_or_default());
     }
@@ -838,8 +863,9 @@ fn execute_plan(
     bundle: &str,
     plan_id: &str,
     prune: bool,
+    check_center: bool,
 ) -> ExecResult {
-    let (access, gate_message) = access(ctx, host);
+    let (access, gate_message) = apply_access(ctx, host, check_center);
     if access == Access::Asleep {
         return ExecResult {
             name: host.name.clone(),
@@ -999,7 +1025,7 @@ pub fn plan(ctx: &Context, hosts: &[HostConfig], prune: bool) -> i32 {
         println!("{name}: skipped (no expected-state profiles)");
     }
     let previews = map_prepared(&prepared, |prepared| {
-        let preview = plan_preview(ctx, prepared.host, &prepared.bundle, prune);
+        let preview = plan_preview(ctx, prepared.host, &prepared.bundle, prune, false);
         (prepared.host.name.clone(), preview)
     });
     for (name, preview) in &previews {
@@ -1128,8 +1154,24 @@ pub fn apply(
     for name in &empty {
         println!("{name}: skipped (no expected-state profiles)");
     }
-    let previews = map_prepared(&prepared, |prepared| {
-        let preview = plan_preview(ctx, prepared.host, &prepared.bundle, prune);
+    let prepared_refs: Vec<_> = prepared.iter().collect();
+    apply_prepared(ctx, &prepared_refs, prune, create_only, yes, false)
+}
+
+fn apply_prepared(
+    ctx: &Context,
+    prepared: &[&PreparedHost<'_>],
+    prune: bool,
+    create_only: bool,
+    yes: bool,
+    check_center: bool,
+) -> i32 {
+    let previews = map_prepared_refs(prepared, |prepared| {
+        // The single-host deferred path already read the controller gate. If
+        // preview has no intervening API request, that answer still serves it.
+        let recheck =
+            check_center && ctx.gate.is_some() && prepared.host.instabox_machine_id.is_some();
+        let preview = plan_preview(ctx, prepared.host, &prepared.bundle, prune, recheck);
         (prepared.host.name.clone(), preview)
     });
     for (name, preview) in &previews {
@@ -1183,13 +1225,21 @@ pub fn apply(
     let pid_by_host: std::collections::BTreeMap<String, String> = eligible.into_iter().collect();
     let runnable: Vec<&PreparedHost> = prepared
         .iter()
+        .copied()
         .filter(|prepared| {
             pid_by_host.contains_key(&prepared.host.name) || unchanged.contains(&prepared.host.name)
         })
         .collect();
     let results = map_prepared_refs(&runnable, |prepared| {
         match pid_by_host.get(&prepared.host.name) {
-            Some(plan_id) => execute_plan(ctx, prepared.host, &prepared.bundle, plan_id, prune),
+            Some(plan_id) => execute_plan(
+                ctx,
+                prepared.host,
+                &prepared.bundle,
+                plan_id,
+                prune,
+                check_center,
+            ),
             None => ExecResult {
                 name: prepared.host.name.clone(),
                 class: ExecClass::Applied,
@@ -1298,8 +1348,12 @@ fn center_gate(ctx: &Context, host: &HostConfig) -> Result<defer::GateReport, St
             &raw.stderr,
         ));
     }
-    parse_json::<defer::GateReport>(&raw.stdout)
-        .map_err(|_| "center gate returned an invalid report".to_string())
+    let report: defer::GateReport = parse_json(&raw.stdout)
+        .map_err(|_| "center gate returned an invalid report".to_string())?;
+    if report.host != host.name {
+        return Err("center gate report named a different host".into());
+    }
+    Ok(report)
 }
 
 fn center_submit(ctx: &Context, host: &HostConfig, payload: &str) -> Result<(), String> {
@@ -1353,7 +1407,7 @@ pub fn apply_deferred(ctx: &Context, hosts: &[HostConfig], create_only: bool, ye
         println!("{name}: skipped (no expected-state profiles)");
     }
 
-    let mut direct: Vec<HostConfig> = Vec::new();
+    let mut direct = Vec::new();
     let mut deferred: Vec<(&PreparedHost, defer::GateReport, Vec<defer::PendingProfile>)> =
         Vec::new();
     let mut failed = false;
@@ -1368,7 +1422,7 @@ pub fn apply_deferred(ctx: &Context, hosts: &[HostConfig], create_only: bool, ye
             }
         };
         if report.is_fresh_running() {
-            direct.push(host.clone());
+            direct.push(prepared_host);
             continue;
         }
         let Some(snapshot) = &report.snapshot else {
@@ -1467,6 +1521,34 @@ pub fn apply_deferred(ctx: &Context, hosts: &[HostConfig], create_only: bool, ye
                 return 1;
             }
         };
+        // The gate answer above was read before the confirmation prompt. A
+        // host can wake while a person is deciding, so re-read the controller
+        // gate for every host still scheduled for submission before opening
+        // any submit SSH channel. If a host is now eligible for the direct
+        // path, abort instead of enqueueing work that the preview no longer
+        // described. Rechecking all hosts first keeps the operation all-or-
+        // nothing before the first submit.
+        for (prepared, _report, _rows) in &changed {
+            let host = prepared.host;
+            let report = match center_gate(ctx, host) {
+                Ok(report) => report,
+                Err(message) => {
+                    eprintln!(
+                        "gha-fleet: {}: gate changed after preview; nothing was submitted: {message}",
+                        host.name
+                    );
+                    return 1;
+                }
+            };
+            if report.is_fresh_running() {
+                eprintln!(
+                    "gha-fleet: {}: host became eligible for direct apply after preview; \
+                     nothing was submitted; rerun the command",
+                    host.name
+                );
+                return 1;
+            }
+        }
         for (prepared, _report, rows) in &changed {
             let host = prepared.host;
             let mut profiles = Vec::new();
@@ -1502,7 +1584,10 @@ pub fn apply_deferred(ctx: &Context, hosts: &[HostConfig], create_only: bool, ye
         }
     }
     if !direct.is_empty() {
-        code = combine_exit(code, apply(ctx, &direct, false, create_only, yes));
+        code = combine_exit(
+            code,
+            apply_prepared(ctx, &direct, false, create_only, yes, true),
+        );
     }
     code
 }

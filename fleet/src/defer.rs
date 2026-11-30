@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +26,16 @@ use crate::time::format_rfc3339;
 
 pub const PENDING_VERSION: u32 = 1;
 pub const MAX_SUBMIT_STDIN_BYTES: usize = 1024 * 1024;
+/// The largest pending file this process will read or write. The queue is
+/// held as text, decoded rows and a write buffer at the same time, so the cap
+/// leaves headroom under the 32 MiB service memory limit instead of matching
+/// it. A queue that grows past this is refused before it can become an
+/// unbounded allocation.
+pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BLOCK_REASON_BYTES: usize = 128;
+// Allow up to six JSON bytes per detail byte, plus the fixed metadata for
+// status, plan ID, timestamps, and the wrapper objects/arrays.
+const TRANSITION_OVERHEAD_BYTES: usize = 6 * MAX_BLOCK_REASON_BYTES + 512;
 pub const MIN_DIRECT_RUN_REMAINING_SECONDS: i64 = 20 * 60;
 pub const CENTER_WRAPPER: &str = "/usr/local/bin/gha-fleet";
 
@@ -166,11 +176,33 @@ fn pending_lock_path(state_dir: &Path, host: &str) -> PathBuf {
 
 pub fn load_pending(state_dir: &Path, host: &str) -> Result<Option<PendingFile>, String> {
     let path = pending_path(state_dir, host);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
+    // Bound the read before allocating a second copy via `read_to_string`. A
+    // persisted queue that grew past the limit must be refused without ever
+    // becoming an unbounded allocation in this process.
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
+        Err(e) => return Err(format!("open {}: {e}", path.display())),
     };
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if metadata.len() > MAX_PENDING_BYTES as u64 {
+        return Err(format!(
+            "pending state for {host} is {} bytes, exceeding the {} byte limit",
+            metadata.len(),
+            MAX_PENDING_BYTES
+        ));
+    }
+    let mut text = String::with_capacity(metadata.len() as usize);
+    file.take(MAX_PENDING_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() > MAX_PENDING_BYTES {
+        return Err(format!(
+            "pending state for {host} exceeds the {MAX_PENDING_BYTES} byte limit"
+        ));
+    }
     let pending: PendingFile =
         serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     validate_pending_file(&pending, host)?;
@@ -178,25 +210,41 @@ pub fn load_pending(state_dir: &Path, host: &str) -> Result<Option<PendingFile>,
 }
 
 pub fn save_pending(state_dir: &Path, pending: &PendingFile) -> Result<(), String> {
-    state::write_json_atomic(
+    let mut bytes = serde_json::to_vec(pending)
+        .map_err(|e| format!("serialize pending state for {}: {e}", pending.host))?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_PENDING_BYTES {
+        return Err(format!(
+            "pending state for {} would be {} bytes, exceeding the {} byte limit",
+            pending.host,
+            bytes.len(),
+            MAX_PENDING_BYTES
+        ));
+    }
+    state::write_bytes_atomic(
         &pending_dir(state_dir),
         &format!("{}.json", pending.host),
-        pending,
+        &bytes,
     )
 }
 
 pub fn remove_pending(state_dir: &Path, host: &str) -> Result<(), String> {
     let path = pending_path(state_dir, host);
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            if let Ok(dir) = fs::File::open(pending_dir(state_dir)) {
-                let _ = dir.sync_all();
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove {}: {e}", path.display())),
-    }
+    let already_absent = match fs::remove_file(&path) {
+        Ok(()) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(format!("remove {}: {e}", path.display())),
+    };
+    // NotFound may be a retry after unlink succeeded but fsync failed.
+    let dir = pending_dir(state_dir);
+    let dir_file = match fs::File::open(&dir) {
+        Ok(file) => file,
+        Err(e) if already_absent && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("open {} for fsync: {e}", dir.display())),
+    };
+    dir_file
+        .sync_all()
+        .map_err(|e| format!("fsync {}: {e}", dir.display()))
 }
 
 /// An exclusive, non-blocking per-host lock. Submit, drop and dispatch all take
@@ -322,11 +370,27 @@ fn validate_profile_name(name: &str) -> Result<(), String> {
 
 /// Validate one untrusted profile document and return its canonical bytes.
 ///
-/// This is deliberately a conservative top-level scan, not a YAML
-/// implementation. It refuses anything that could smuggle a second document or
-/// a duplicate top-level key past the node's decoder.
+/// The center only needs to prove two facts about the document it will hand to
+/// the node: it is exactly one YAML document, and its top-level `name` and
+/// `managed_by` scalars are exactly the claim. Everything else, including flow
+/// mappings such as `repo: {owner: me, name: app}` and block sequences under
+/// `labels`, is left to the node's YAML decoder and preserved byte-for-byte.
+///
+/// The scan is deliberately conservative: quoted/complex top-level keys,
+/// merge keys, anchors and aliases are refused rather than interpreted, so no
+/// second document or duplicate key can be hidden from this check and then be
+/// seen by the node.
 pub fn validate_profile_doc(name: &str, yaml: &str) -> Result<String, String> {
     validate_profile_name(name)?;
+    // Go's YAML decoder sees these as line breaks, but this scan only sees
+    // LF/CRLF. Check the original bytes before adding a final newline.
+    if yaml.contains(['\u{85}', '\u{2028}', '\u{2029}'])
+        || yaml
+            .match_indices('\r')
+            .any(|(index, _)| yaml.as_bytes().get(index + 1) != Some(&b'\n'))
+    {
+        return Err("profile document must use LF or CRLF line breaks".into());
+    }
     if yaml.trim().is_empty() {
         return Err("profile document is empty".into());
     }
@@ -334,20 +398,35 @@ pub fn validate_profile_doc(name: &str, yaml: &str) -> Result<String, String> {
     let mut keys = BTreeSet::new();
     let mut name_value: Option<String> = None;
     let mut managed_by: Option<String> = None;
+    let mut sensitive_scalar_line = false;
     for raw in doc.split('\n') {
+        // Match Go's bundle splitter: it compares the line after removing one
+        // trailing CR, so a CRLF delimiter is still a delimiter.
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        if line.starts_with('\t') {
+            // A tab cannot indent a YAML block. Refuse instead of letting the
+            // node see a different structure than this scanner did.
+            return Err("unexpected top-level content".into());
+        }
         if line.starts_with(char::is_whitespace) {
-            // Nested content is the node's business.
+            // A multi-line plain scalar for `name`/`managed_by` could resolve
+            // to a different value in the node's decoder, so those keys may
+            // not have indented continuation content. Everything else,
+            // including block scalar text under other keys, is the node's
+            // business.
+            if sensitive_scalar_line {
+                return Err("unsupported top-level scalar".into());
+            }
             continue;
         }
         if line.starts_with("---") || line.starts_with("...") || line.starts_with('%') {
             return Err("profile document may not contain a YAML document marker".into());
         }
-        let Some((key, value)) = line.split_once(':') else {
+        let Some((key, value)) = split_mapping_line(line) else {
             return Err("unexpected top-level content".into());
         };
         let key = key.trim();
@@ -356,18 +435,27 @@ pub fn validate_profile_doc(name: &str, yaml: &str) -> Result<String, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         {
-            return Err(format!("unsupported top-level key {key:?}"));
+            // Quoted keys, explicit keys and merge keys (<<) are refused here:
+            // otherwise they could reintroduce a name/owner that this scan
+            // cannot see but the node's YAML decoder would.
+            return Err("unsupported top-level key".into());
         }
         if matches!(key, "delete" | "prune") {
-            return Err(format!("top-level key {key:?} is not allowed"));
+            return Err("top-level key is not allowed".into());
         }
         if !keys.insert(key.to_string()) {
-            return Err(format!("duplicate top-level key {key:?}"));
+            return Err("duplicate top-level key".into());
         }
-        let value = unquote_scalar(value)?;
+        sensitive_scalar_line = false;
         match key {
-            "name" => name_value = Some(value),
-            "managed_by" => managed_by = Some(value),
+            "name" => {
+                name_value = Some(parse_top_level_scalar(value)?);
+                sensitive_scalar_line = true;
+            }
+            "managed_by" => {
+                managed_by = Some(parse_top_level_scalar(value)?);
+                sensitive_scalar_line = true;
+            }
             _ => {}
         }
     }
@@ -382,35 +470,208 @@ pub fn validate_profile_doc(name: &str, yaml: &str) -> Result<String, String> {
     Ok(doc)
 }
 
-fn unquote_scalar(value: &str) -> Result<String, String> {
-    let value = value.trim();
-    let value = match value.split_once('#') {
-        Some((before, _)) => before.trim_end(),
-        None => value,
-    };
-    let value = if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    };
-    if value.is_empty()
-        || value.contains(char::is_whitespace)
-        || value.contains([
-            '"', '\'', '[', ']', '{', '}', '&', '*', '!', '|', '>', '@', '`',
-        ])
+/// Split a top-level block mapping line at a YAML mapping separator. Unlike
+/// `split_once(':')`, this ignores `name:alpha` (a plain scalar in YAML, not a
+/// mapping) and only accepts a colon followed by whitespace or end of line.
+fn split_mapping_line(line: &str) -> Option<(&str, &str)> {
+    for (index, ch) in line.char_indices() {
+        if ch != ':' {
+            continue;
+        }
+        let rest = &line[index + 1..];
+        if rest.is_empty() || rest.starts_with([' ', '\t']) {
+            return Some((&line[..index], rest));
+        }
+    }
+    None
+}
+
+/// Parse a scalar attached to a top-level `name` or `managed_by` key. The
+/// result must equal a safe profile name or the literal `fleet`, so this parser
+/// only needs plain, single-quoted and double-quoted scalars. Anything that
+/// could resolve differently (tags, anchors, aliases, block scalars, flow
+/// collections) is refused with a fixed message that never echoes the value.
+fn parse_top_level_scalar(value: &str) -> Result<String, String> {
+    let value = value.trim_start_matches([' ', '\t']);
+    if value.is_empty() {
+        return Err("unsupported top-level scalar".into());
+    }
+    if value.starts_with('\'') {
+        let (text, rest) = parse_single_quoted(value)?;
+        ensure_scalar_tail(rest)?;
+        return Ok(text);
+    }
+    if value.starts_with('"') {
+        let (text, rest) = parse_double_quoted(value)?;
+        ensure_scalar_tail(rest)?;
+        return Ok(text);
+    }
+    // Plain scalar: a `#` starts a comment only at the start of the value or
+    // after whitespace. A value that still contains whitespace or starts with
+    // a YAML indicator cannot equal a safe name or `fleet`.
+    let mut end = value.len();
+    let mut previous_whitespace = true;
+    for (index, ch) in value.char_indices() {
+        if ch == '#' && previous_whitespace {
+            end = index;
+            break;
+        }
+        previous_whitespace = ch.is_whitespace();
+    }
+    let text = value[..end].trim_end();
+    if text.is_empty()
+        || text.chars().any(char::is_whitespace)
+        || text.starts_with(|ch: char| {
+            matches!(
+                ch,
+                '-' | '?'
+                    | ':'
+                    | ','
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '&'
+                    | '*'
+                    | '!'
+                    | '|'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '%'
+                    | '@'
+                    | '`'
+            )
+        })
     {
         return Err("unsupported top-level scalar".into());
     }
-    Ok(value.to_string())
+    Ok(text.to_string())
+}
+
+fn parse_single_quoted(value: &str) -> Result<(String, &str), String> {
+    let body = &value[1..];
+    let mut parsed = String::new();
+    let mut offset = 0;
+    while offset < body.len() {
+        let ch = body[offset..]
+            .chars()
+            .next()
+            .ok_or_else(|| "unsupported top-level scalar".to_string())?;
+        offset += ch.len_utf8();
+        if ch == '\'' {
+            if body[offset..].starts_with('\'') {
+                parsed.push('\'');
+                offset += 1;
+            } else {
+                return Ok((parsed, &body[offset..]));
+            }
+        } else {
+            parsed.push(ch);
+        }
+    }
+    Err("unsupported top-level scalar".into())
+}
+
+fn parse_double_quoted(value: &str) -> Result<(String, &str), String> {
+    let body = &value[1..];
+    let mut parsed = String::new();
+    let mut offset = 0;
+    while offset < body.len() {
+        let ch = body[offset..]
+            .chars()
+            .next()
+            .ok_or_else(|| "unsupported top-level scalar".to_string())?;
+        offset += ch.len_utf8();
+        match ch {
+            '"' => return Ok((parsed, &body[offset..])),
+            '\\' => {
+                let escape = body[offset..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unsupported top-level scalar".to_string())?;
+                offset += escape.len_utf8();
+                let decoded = match escape {
+                    '0' => '\0',
+                    'a' => '\u{7}',
+                    'b' => '\u{8}',
+                    't' => '\t',
+                    'n' => '\n',
+                    'v' => '\u{b}',
+                    'f' => '\u{c}',
+                    'r' => '\r',
+                    'e' => '\u{1b}',
+                    ' ' => ' ',
+                    '"' => '"',
+                    '/' => '/',
+                    '\\' => '\\',
+                    'N' => '\u{85}',
+                    '_' => '\u{a0}',
+                    'L' => '\u{2028}',
+                    'P' => '\u{2029}',
+                    'x' => parse_hex_escape(body, &mut offset, 2)?,
+                    'u' => parse_hex_escape(body, &mut offset, 4)?,
+                    'U' => parse_hex_escape(body, &mut offset, 8)?,
+                    _ => return Err("unsupported top-level scalar".into()),
+                };
+                parsed.push(decoded);
+            }
+            _ => parsed.push(ch),
+        }
+    }
+    Err("unsupported top-level scalar".into())
+}
+
+fn parse_hex_escape(body: &str, offset: &mut usize, digits: usize) -> Result<char, String> {
+    let end = offset
+        .checked_add(digits)
+        .ok_or_else(|| "unsupported top-level scalar".to_string())?;
+    let hex = body
+        .get(*offset..end)
+        .ok_or_else(|| "unsupported top-level scalar".to_string())?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("unsupported top-level scalar".into());
+    }
+    let value =
+        u32::from_str_radix(hex, 16).map_err(|_| "unsupported top-level scalar".to_string())?;
+    *offset = end;
+    char::from_u32(value).ok_or_else(|| "unsupported top-level scalar".to_string())
+}
+
+fn ensure_scalar_tail(rest: &str) -> Result<(), String> {
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok(())
+    } else {
+        Err("unsupported top-level scalar".into())
+    }
 }
 
 pub fn bundle_from_profiles(profiles: &[PendingProfile]) -> Result<String, String> {
     let mut docs = Vec::with_capacity(profiles.len());
+    let mut total = 0usize;
     for profile in profiles {
-        docs.push(validate_profile_doc(&profile.name, &profile.yaml)?);
+        let doc = validate_profile_doc(&profile.name, &profile.yaml)?;
+        total = total
+            .checked_add(doc.len())
+            .ok_or_else(|| "content too large".to_string())?;
+        if total > MAX_BUNDLE_BYTES {
+            // Stop before joining every document into one second allocation.
+            return Err("content too large".into());
+        }
+        docs.push(doc);
+    }
+    let separators = docs
+        .len()
+        .saturating_sub(1)
+        .checked_mul("---\n".len())
+        .ok_or_else(|| "content too large".to_string())?;
+    if total
+        .checked_add(separators)
+        .map(|size| size > MAX_BUNDLE_BYTES)
+        .unwrap_or(true)
+    {
+        return Err("content too large".into());
     }
     Ok(docs.join("---\n"))
 }
@@ -530,6 +791,37 @@ pub fn submission_rows(
     Ok(rows)
 }
 
+// Count the actual escaped size without allocating a second queue buffer.
+struct JsonSize(usize);
+
+impl Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_transition_capacity(pending: &PendingFile) -> Result<(), String> {
+    let mut size = JsonSize(1); // final newline
+    serde_json::to_writer(&mut size, pending)
+        .map_err(|e| format!("serialize pending state for {}: {e}", pending.host))?;
+    // InFlight may repeat every name (safe ASCII), plus quotes and a comma.
+    // Blocked drops InFlight; Applied replaces the old history and converts
+    // each pending row to a smaller receipt (no YAML or original_sha).
+    let names: usize = pending.profiles.iter().map(|row| row.name.len() + 3).sum();
+    if size.0 + names + TRANSITION_OVERHEAD_BYTES > MAX_PENDING_BYTES {
+        return Err(format!(
+            "host {} pending state exceeds the {MAX_PENDING_BYTES} byte limit with transition reserve; drop it or submit fewer/smaller profiles",
+            pending.host
+        ));
+    }
+    Ok(())
+}
+
 /// Merge new rows by name. A host with an in-flight dispatch cannot be
 /// overwritten until it has been recovered to blocked.
 pub fn merge_pending(
@@ -540,18 +832,20 @@ pub fn merge_pending(
     rows: Vec<PendingProfile>,
     now_seconds: i64,
 ) -> Result<PendingFile, String> {
-    let now = format_rfc3339(now_seconds);
-    let mut by_name: BTreeMap<String, PendingProfile> = BTreeMap::new();
-    let mut last_applied_at = None;
-    let mut last_apply = None;
-    if let Some(existing) = existing {
+    if let Some(existing) = existing.as_ref() {
         if existing.status == PendingStatus::InFlight {
             return Err(format!(
                 "host {host} has an in-flight dispatch; refusing to replace it"
             ));
         }
-        last_applied_at = existing.last_applied_at.clone();
-        last_apply = existing.last_apply.clone();
+    }
+    let now = format_rfc3339(now_seconds);
+    let mut by_name: BTreeMap<String, PendingProfile> = BTreeMap::new();
+    let mut last_applied_at = None;
+    let mut last_apply = None;
+    if let Some(existing) = existing {
+        last_applied_at = existing.last_applied_at;
+        last_apply = existing.last_apply;
         if existing.status != PendingStatus::Applied {
             for row in existing.profiles {
                 by_name.insert(row.name.clone(), row);
@@ -570,7 +864,7 @@ pub fn merge_pending(
             "host {host} has non-create pending profiles; drop them or submit without --create-only"
         ));
     }
-    Ok(PendingFile {
+    let pending = PendingFile {
         version: PENDING_VERSION,
         host: host.to_string(),
         status: PendingStatus::Pending,
@@ -584,7 +878,9 @@ pub fn merge_pending(
         last_applied_at,
         last_apply,
         in_flight: None,
-    })
+    };
+    check_transition_capacity(&pending)?;
+    Ok(pending)
 }
 
 pub fn read_submission_stdin() -> Result<String, String> {
@@ -875,13 +1171,11 @@ pub fn dispatch_pending<D: DispatchDeps>(
     let now = deps.now();
     let bundle = match bundle_from_profiles(&pending.profiles) {
         Ok(bundle) => bundle,
+        Err(message) if message == "content too large" => {
+            return block_pending(config, &mut pending, now, "content too large".into());
+        }
         Err(message) => {
-            return block_pending(
-                config,
-                &mut pending,
-                now,
-                format!("pending state is invalid: {message}"),
-            )
+            return block_pending_invalid(config, &mut pending, now, host, &message);
         }
     };
     if bundle.len() > MAX_BUNDLE_BYTES {
@@ -895,8 +1189,9 @@ pub fn dispatch_pending<D: DispatchDeps>(
         Ok(reply) => reply,
         Err(message) => {
             eprintln!(
-                "gha-fleet serve: {}: dry-run request failed: {message}",
-                host.name
+                "gha-fleet serve: {}: dry-run request failed: {}",
+                host.name,
+                api::sanitize_log_detail(host, &message)
             );
             return block_pending(
                 config,
@@ -924,13 +1219,11 @@ pub fn dispatch_pending<D: DispatchDeps>(
     } else {
         let filtered = match bundle_from_profiles(&writes) {
             Ok(bundle) => bundle,
+            Err(message) if message == "content too large" => {
+                return block_pending(config, &mut pending, now, "content too large".into());
+            }
             Err(message) => {
-                return block_pending(
-                    config,
-                    &mut pending,
-                    now,
-                    format!("pending state is invalid: {message}"),
-                )
+                return block_pending_invalid(config, &mut pending, now, host, &message);
             }
         };
         if filtered.len() > MAX_BUNDLE_BYTES {
@@ -942,13 +1235,18 @@ pub fn dispatch_pending<D: DispatchDeps>(
         let command = apply_command(host, None);
         let reply = match deps.exec_stdin(host, &command, &filtered, host.timeout_seconds) {
             Ok(reply) => reply,
-            Err(_) => {
+            Err(message) => {
+                eprintln!(
+                    "gha-fleet serve: {}: filtered dry-run request failed: {}",
+                    host.name,
+                    api::sanitize_log_detail(host, &message)
+                );
                 return block_pending(
                     config,
                     &mut pending,
                     now,
                     "node dry-run result unknown".into(),
-                )
+                );
             }
         };
         let plan = match classify_plan_reply(&reply) {
@@ -993,8 +1291,9 @@ pub fn dispatch_pending<D: DispatchDeps>(
         Ok(reply) => reply,
         Err(message) => {
             eprintln!(
-                "gha-fleet serve: {}: execute request failed: {message}",
-                host.name
+                "gha-fleet serve: {}: execute request failed: {}",
+                host.name,
+                api::sanitize_log_detail(host, &message)
             );
             return block_pending(
                 config,
@@ -1182,12 +1481,32 @@ fn classify_execute_reply(
     Ok(())
 }
 
+fn block_pending_invalid(
+    config: &FleetConfig,
+    pending: &mut PendingFile,
+    now: i64,
+    host: &HostConfig,
+    message: &str,
+) -> DispatchResult {
+    eprintln!(
+        "gha-fleet serve: {}: pending state is invalid: {}",
+        host.name,
+        api::sanitize_log_detail(host, message)
+    );
+    block_pending(config, pending, now, "pending state is invalid".into())
+}
+
 fn block_pending(
     config: &FleetConfig,
     pending: &mut PendingFile,
     now: i64,
     reason: String,
 ) -> DispatchResult {
+    let reason = if reason.len() > MAX_BLOCK_REASON_BYTES {
+        "dispatch blocked".into()
+    } else {
+        reason
+    };
     pending.status = PendingStatus::Blocked;
     pending.blocked_reason = Some(reason.clone());
     pending.last_attempt_at = Some(format_rfc3339(now));
@@ -1549,6 +1868,9 @@ mod tests {
             "name: a\nmanaged_by: local\n",
             "name: a\nmanaged_by: fleet\ndelete: yes\n",
             "name: a\nmanaged_by: fleet\nprune: true\n",
+            "name:a\nmanaged_by: fleet\n",
+            "name: a\n  b\nmanaged_by: fleet\n",
+            "name: a\nmanaged_by: fleet\n  b\n",
             "name: a\nmanaged_by: fleet\n...\n",
         ] {
             assert!(validate_profile_doc("a", yaml).is_err(), "{yaml:?}");
@@ -1557,6 +1879,217 @@ mod tests {
         let error =
             validate_profile_doc("a", "name: a\nmanaged_by: fleet\n- raw content\n").unwrap_err();
         assert!(!error.contains("raw content"), "{error}");
+    }
+
+    #[test]
+    fn accepts_real_profile_shapes_and_preserves_bytes() {
+        // These are the shapes the node's own profile decoder accepts: flow
+        // mappings, block mappings, block sequences, labels, resources and
+        // paths with colons. The center must not try to parse them.
+        let yaml = "name: alpha\n\
+repo: {owner: me, name: app}\n\
+service: {name: gha-alpha.service}\n\
+runner:\n  labels: [self-hosted, linux, x64]\n  resources:\n    cpu: 4\n\
+docker:\n  env:\n    IMAGE: registry.example:5000/app\n  volumes:\n    - /var/run/docker.sock:/var/run/docker.sock\n\
+paths:\n  workdir: /srv/runner\n\
+managed_by: fleet\n";
+        let canonical = validate_profile_doc("alpha", yaml).unwrap();
+        assert_eq!(canonical, yaml, "validated bytes must not be normalized");
+
+        let crlf = yaml.replace('\n', "\r\n");
+        assert_eq!(
+            validate_profile_doc("alpha", &crlf).unwrap(),
+            crlf,
+            "CRLF bytes must survive validation"
+        );
+        assert_eq!(
+            validate_profile_doc("alpha", "name: \"alpha\"\nmanaged_by: 'fleet' # ok\n").unwrap(),
+            "name: \"alpha\"\nmanaged_by: 'fleet' # ok\n"
+        );
+        // Go's splitter treats `---\r` as a delimiter, so the validator must
+        // reject it on both LF and CRLF documents.
+        for bad in [
+            "name: alpha\nmanaged_by: fleet\n---\n",
+            "name: alpha\r\nmanaged_by: fleet\r\n---\r\n",
+        ] {
+            assert!(validate_profile_doc("alpha", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_extra_documents_hidden_by_non_lf_yaml_line_breaks() {
+        for separator in ['\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            // The custom LF-only scanner used to skip the entire extra document as a comment.
+            let yaml = format!(
+                "name: alpha\nmanaged_by: fleet\n# comment{separator}---{separator}name: beta\n"
+            );
+            assert!(validate_profile_doc("alpha", &yaml).is_err(), "{yaml:?}");
+        }
+        assert!(validate_profile_doc("alpha", "name: alpha\nmanaged_by: fleet\r").is_err());
+    }
+
+    #[test]
+    fn merge_and_load_refuse_oversized_queues_before_parsing() {
+        let state = temp_state("oversize-load");
+        let dir = pending_dir(&state);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.json");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_PENDING_BYTES as u64 + 1).unwrap();
+        let error = load_pending(&state, "s1").unwrap_err();
+        assert!(error.contains("exceeding"), "{error}");
+        fs::remove_dir_all(state).unwrap();
+
+        let big = PendingProfile {
+            name: "big".into(),
+            yaml: "x".repeat(MAX_PENDING_BYTES),
+            action: "create".into(),
+            original_sha: ABSENT_SHA.into(),
+            new_sha: "a".repeat(64),
+        };
+        let error = merge_pending(None, "s1", "abcdef123", false, vec![big], 1).unwrap_err();
+        assert!(error.contains("byte limit"), "{error}");
+    }
+
+    #[test]
+    fn save_pending_propagates_directory_failures() {
+        let state = temp_state("save-fail");
+        // A regular file where the pending directory belongs makes the strict
+        // directory creation/sync path fail; the caller must see that error
+        // rather than treating the write as durable.
+        fs::write(state.join("pending"), "not a directory").unwrap();
+        let pending = merge_pending(
+            None,
+            "s1",
+            "abcdef123",
+            false,
+            vec![create_row("a")],
+            1_800_000_000,
+        )
+        .unwrap();
+        let error = save_pending(&state, &pending).unwrap_err();
+        assert!(error.contains("pending"), "{error}");
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn drop_retries_directory_sync_even_when_the_pending_file_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can open the directory even without read permission.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let state = temp_state("drop-retry");
+        let dir = pending_dir(&state);
+        fs::create_dir(&dir).unwrap();
+        fs::write(pending_path(&state, "s1"), "pending").unwrap();
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        // The entry can be unlinked, but opening the directory for fsync fails.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let first = remove_pending(&state, "s1");
+        let unlinked = !pending_path(&state, "s1").exists();
+        let retry = remove_pending(&state, "s1");
+        fs::set_permissions(&dir, permissions).unwrap();
+        remove_pending(&state, "s1").unwrap();
+        fs::remove_dir_all(state).unwrap();
+
+        assert!(first.unwrap_err().contains("fsync"));
+        assert!(unlinked);
+        assert!(retry.unwrap_err().contains("fsync"));
+    }
+
+    #[test]
+    fn merge_reserves_room_to_persist_a_blocked_queue_near_the_limit() {
+        let state = temp_state("transition-room");
+        let config = test_config(state.clone());
+        let now = 1_800_000_000;
+        let template = create_row("a");
+        let base =
+            merge_pending(None, "s1", "abcdef123", false, vec![template.clone()], now).unwrap();
+        let base_size = serde_json::to_vec(&base).unwrap().len() + 1;
+        let sized_row = |size: usize| {
+            let padding = "x".repeat(size - base_size - 3); // `#`, text, escaped newline
+            row(
+                "a",
+                &format!("{}#{padding}\n", template.yaml),
+                "create",
+                ABSENT_SHA,
+            )
+        };
+
+        // This leaves one byte less than the 33-byte "content too large" transition.
+        let near = sized_row(MAX_PENDING_BYTES - 32);
+        let error = merge_pending(None, "s1", "abcdef123", false, vec![near], now)
+            .err()
+            .expect("admission must leave room for the blocked state");
+        assert!(error.contains("byte limit"), "{error}");
+
+        let fits = sized_row(MAX_PENDING_BYTES - 4096);
+        save_pending_file(&config, vec![fits], false);
+        let result = dispatch_pending(&config, &config.hosts["s1"], &Fake::new(0, vec![]));
+        assert_eq!(
+            result,
+            DispatchResult::Blocked {
+                reason: "content too large".into()
+            }
+        );
+        let blocked = load_pending(&state, "s1").unwrap().unwrap();
+        assert_eq!(blocked.status, PendingStatus::Blocked);
+        let size = fs::metadata(pending_path(&state, "s1")).unwrap().len() as usize;
+        assert!(size > MAX_PENDING_BYTES - 4096 && size <= MAX_PENDING_BYTES);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn bounded_repeated_submits_keep_prior_queue_and_stop_growing() {
+        let state = temp_state("bounded-repeat");
+        let config = test_config(state.clone());
+        let mut current: Option<PendingFile> = None;
+        let mut accepted = 0usize;
+        let mut error = String::new();
+        for index in 0..32 {
+            let name = format!("p{index}");
+            let yaml = format!(
+                "name: {name}\nmanaged_by: fleet\n#{}\n",
+                "x".repeat(1024 * 1024)
+            );
+            let row = PendingProfile {
+                name: name.clone(),
+                new_sha: sha256_hex(yaml.as_bytes()),
+                yaml,
+                action: "create".into(),
+                original_sha: ABSENT_SHA.into(),
+            };
+            match merge_pending(
+                current.take(),
+                "s1",
+                "abcdef123",
+                false,
+                vec![row],
+                1_800_000_000 + index,
+            ) {
+                Ok(next) => {
+                    save_pending(&config.state_dir, &next).unwrap();
+                    current = Some(next);
+                    accepted += 1;
+                }
+                Err(message) => {
+                    error = message;
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0, "{error}");
+        assert!(
+            accepted < 32,
+            "repeated submits grew without a bound: {accepted}"
+        );
+        assert!(error.contains("byte limit"), "{error}");
+        let kept = load_pending(&config.state_dir, "s1").unwrap().unwrap();
+        assert_eq!(kept.profiles.len(), accepted);
+        assert_eq!(kept.status, PendingStatus::Pending);
+        fs::remove_dir_all(state).unwrap();
     }
 
     #[test]
@@ -1882,6 +2415,31 @@ mod tests {
         assert!(row.yaml.len() > MAX_BUNDLE_BYTES);
         write_snapshot(&config, &[]);
         save_pending_file(&config, vec![row], false);
+        let deps = Fake::new(1, vec![]);
+        let result = dispatch_pending(&config, &config.hosts["s1"], &deps);
+        assert!(
+            matches!(result, DispatchResult::Blocked { ref reason } if reason == "content too large"),
+            "{result:?}"
+        );
+        assert!(deps.calls.borrow().is_empty());
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn aggregate_bundle_over_limit_is_blocked_without_exec() {
+        let state = temp_state("oversized-aggregate");
+        let config = test_config(state.clone());
+        let mut first = String::from("name: first\nmanaged_by: fleet\n#");
+        first.push_str(&"x".repeat(MAX_BUNDLE_BYTES / 2));
+        let mut second = String::from("name: second\nmanaged_by: fleet\n#");
+        second.push_str(&"y".repeat(MAX_BUNDLE_BYTES / 2));
+        let rows = vec![
+            row("first", &first, "create", ABSENT_SHA),
+            row("second", &second, "create", ABSENT_SHA),
+        ];
+        assert!(first.len() + second.len() > MAX_BUNDLE_BYTES);
+        write_snapshot(&config, &[]);
+        save_pending_file(&config, rows, false);
         let deps = Fake::new(1, vec![]);
         let result = dispatch_pending(&config, &config.hosts["s1"], &deps);
         assert!(

@@ -18,15 +18,15 @@
 #
 # Required sudoers entries (replace <ssh-user>, <sha> and <host> with each
 # configured runner host; do not use a wildcard for the whole command line --
-# it would also permit `serve` or other subcommands as root):
-#   <ssh-user> ALL=(root) NOPASSWD: /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-#     HOME=/nonexistent LC_ALL=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet gate <host>
-#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-#     HOME=/nonexistent LC_ALL=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet status --cached
-#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... submit <host>
-#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending
-#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending <host>
-#   <ssh-user> ALL=(gha-fleet) NOPASSWD: ... pending drop <host>
+# it would also permit `serve` or other subcommands as root). Sudoers requires
+# `=` and `:` inside environment assignments to be backslash-escaped, and the
+# full command including every argument must appear on one logical line:
+#   <ssh-user> ALL=(root) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet gate <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet status --cached
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet submit <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet pending
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet pending <host>
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet pending drop <host>
 # List each host explicitly. The wrapper itself enforces the same whitelist, so
 # sudoers remains a second, independent boundary.
 

@@ -359,6 +359,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             Command::Plan { prune }
         }
         "apply" => {
+            if defer && (hosts.len() != 1 || hosts[0] == "all") {
+                return Err(
+                    "apply --defer requires exactly one explicit --host HOST (not 'all')".into(),
+                );
+            }
             if create_only && prune {
                 return Err("apply does not accept --create-only with --prune".into());
             }

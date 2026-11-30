@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -223,6 +224,99 @@ fn apply_defer_sleeping_submits_and_never_connects_to_the_node() {
 }
 
 #[test]
+fn apply_defer_rechecks_the_gate_after_confirmation_and_does_not_enqueue() {
+    let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+    env.set_center_ssh("center");
+    env.write_profile("s1", "alpha", "name: alpha\nmanaged_by: fleet\n");
+    write_profiles_snapshot(&env, "s1", snapshot(&[]));
+    // The preview sees the host asleep and prepares a deferred submission.
+    // By the time the confirmation would have returned the host is running,
+    // so enqueueing would silently do work the preview did not describe.
+    env.write_response(
+        "center",
+        "gate.0",
+        &gate_response("sleeping", None, snapshot(&[])),
+    )
+    .write_response(
+        "center",
+        "gate.1",
+        &gate_response("running", Some(3600), snapshot(&[])),
+    )
+    .write_response(
+        "center",
+        "submit",
+        r#"{"host":"s1","profiles":1,"status":"pending"}"#,
+    );
+    init_git(&env.expected);
+
+    let output = env.run_yes(&["apply", "--host", "s1", "--defer", "--yes"], &[]);
+    assert_eq!(code(&output), 1, "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("became eligible for direct apply"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!env.argv_log("center").contains("CALL center.submit"));
+    assert!(env.argv_log("s1").is_empty());
+    assert!(!env.state.join("pending/s1.json").exists());
+}
+
+#[test]
+fn apply_defer_requires_one_explicit_host() {
+    let env = TestEnv::new(vec![
+        FakeHost::gated("s1", "m_s1", "S1_KEY"),
+        FakeHost::gated("s2", "m_s2", "S2_KEY"),
+    ]);
+    for args in [
+        vec!["apply", "--defer", "--yes"],
+        vec!["apply", "--host", "all", "--defer", "--yes"],
+        vec!["apply", "--host", "s1", "--host", "s2", "--defer", "--yes"],
+    ] {
+        let output = env.run_yes(&args, &[]);
+        assert_eq!(code(&output), 2, "{args:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("exactly one explicit --host"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn submit_accepts_real_profile_shapes_without_normalizing_bytes() {
+    let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+    let yaml = "name: alpha\n\
+repo: {owner: me, name: app}\n\
+service: {name: gha-alpha.service}\n\
+runner:\n  labels: [self-hosted, linux, x64]\n\
+docker:\n  env:\n    IMAGE: registry.example:5000/app\n\
+resources:\n  memory: 2G\n\
+paths:\n  state: /var/lib/gha-runner-tui/state/alpha.json\n\
+managed_by: fleet\n";
+    write_profiles_snapshot(&env, "s1", snapshot(&[]));
+    let payload = json!({
+        "host": "s1",
+        "commit": "abcdef123",
+        "create_only": false,
+        "profiles": [{
+            "name": "alpha",
+            "yaml": yaml,
+            "action": "create",
+            "original_sha": "absent",
+            "new_sha": sha256_hex(yaml.as_bytes()),
+        }]
+    })
+    .to_string();
+    let output = env.run_stdin(&["submit", "s1"], &[], &payload);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    let pending = env.run_yes(&["pending", "s1"], &[]);
+    assert_eq!(code(&pending), 0, "{}", stderr(&pending));
+    let text = stdout(&pending);
+    assert!(text.contains("alpha: create absent ->"), "{text}");
+    assert!(!text.contains("managed_by"), "raw YAML leaked: {text}");
+}
+
+#[test]
 fn apply_defer_create_only_refuses_updates_before_submit() {
     let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
     env.set_center_ssh("center");
@@ -321,7 +415,92 @@ fn apply_defer_direct_path_reuses_the_existing_preview_and_apply_flow() {
     let log = env.argv_log("s1");
     assert!(log.contains("CALL s1.apply.preview"), "{log}");
     assert!(log.contains("CALL s1.apply.execute"), "{log}");
-    assert!(!env.argv_log("center").contains("CALL center.submit"));
+    let center_log = env.argv_log("center");
+    assert_eq!(center_log.matches("CALL center.gate\n").count(), 3);
+    assert!(!center_log.contains("CALL center.submit"));
+}
+
+#[test]
+fn apply_defer_direct_path_stops_if_the_gate_closes_before_either_ssh() {
+    let api = MockApi::start(r#"{"id":"m_s1","state":"running"}"#);
+    for preview_allowed in [false, true] {
+        let env = TestEnv::new(vec![FakeHost::gated("s1", "m_s1", "S1_KEY")]);
+        env.set_center_ssh("center");
+        env.write_profile("s1", "a-create", "name: a-create\nmanaged_by: fleet\n");
+        let running = gate_response("running", Some(1200), Value::Null);
+        let closed = gate_response("running", Some(1199), Value::Null);
+        env.write_response("center", "gate.0", &running)
+            .write_response(
+                "center",
+                "gate.1",
+                if preview_allowed { &running } else { &closed },
+            )
+            .write_response("center", "gate.2", &closed)
+            .write_response_file("s1", "apply.preview", &common::fixture("plan-mixed.json"))
+            .write_response_file("s1", "apply.execute", &common::fixture("execute-ok.json"));
+
+        let output = env.run_yes(
+            &["apply", "--host", "s1", "--defer", "--yes"],
+            &[
+                ("S1_KEY", "secret"),
+                ("GHA_FLEET_INSTABOX_API_BASE", api.base.as_str()),
+            ],
+        );
+        assert_eq!(code(&output), 1, "{}\n{}", stdout(&output), stderr(&output));
+        assert!(stdout(&output).contains("no longer eligible for direct apply"));
+        let node_log = env.argv_log("s1");
+        assert_eq!(node_log.contains("CALL s1.apply.preview"), preview_allowed);
+        assert!(!node_log.contains("CALL s1.apply.execute"));
+        assert!(!env.argv_log("center").contains("CALL center.submit"));
+    }
+}
+
+#[test]
+fn documented_sudoers_rules_are_valid() {
+    // `visudo` is part of the deployment target; skip only when the local
+    // development host does not have it. Every rule documented in the wrapper
+    // is rendered with concrete values and parsed as one sudoers file.
+    if Command::new("visudo").arg("-V").output().is_err() {
+        return;
+    }
+    let template = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/gha-fleet-wrapper"),
+    )
+    .unwrap();
+    let rules: Vec<String> = template
+        .lines()
+        .filter_map(|line| {
+            let rule = line.trim().strip_prefix('#')?.trim();
+            if !rule.contains("NOPASSWD:") {
+                return None;
+            }
+            Some(
+                rule.replace("<ssh-user>", "alice")
+                    .replace("<sha>", "abc123")
+                    .replace("<host>", "s1"),
+            )
+        })
+        .collect();
+    assert!(rules.len() >= 6, "{rules:#?}");
+    let mut child = Command::new("visudo")
+        .args(["-c", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{}\n", rules.join("\n")).as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "visudo rejected documented rules: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

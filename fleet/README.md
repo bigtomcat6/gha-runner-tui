@@ -83,7 +83,8 @@ host. Runtime and adopt `--match` values are limited to
   the offending host/profile/action pairs. It cannot be combined with `--prune`
   (argument error, exit 2). `--defer` cannot be combined with `--prune` either
   (argument error, exit 2).
-- `apply --defer` — asks the center wrapper for a fresh controller-log gate.
+- `apply --defer` requires exactly one explicit `--host HOST` (not omitted, not
+  `all`). It asks the center wrapper for a fresh controller-log gate.
   Only `state=running` with `run-remaining` at least 20 minutes takes the
   existing direct plan/confirm/apply path. Every other state stays deferred and
   never opens SSH to the node: the center profile hashes are compared with the
@@ -191,28 +192,46 @@ skipping.
 raw decoded `yaml` bytes, not normalized or re-encoded. A failed or incomplete
 export leaves the previous hash file untouched.
 
-Submissions are untrusted. The center validates each profile with a conservative
-top-level scan (one document, no `---`/`...`, no duplicate top-level keys, no
-`delete`/`prune`, exactly one matching `name`, `managed_by: fleet`), recomputes
-the sha256, checks `create`/`update` against the stored snapshot and rejects
-payloads for unknown or unsafe hosts. Pending is stored per host in
-`pending/<host>.json`; same-name rows replace old rows and a re-submit updates
-the submit time. Submit, drop and dispatch hold an exclusive per-host lock and
-use atomic replace + fsync.
+Submissions are untrusted. The center validates only the top-level YAML facts it
+must trust (one document with no extra `---`/`...` delimiter, no duplicate
+top-level keys, no `delete`/`prune`, exactly one matching `name`,
+`managed_by: fleet`). Nested repository, label, resource and path mappings and
+flow scalars are left to the node's YAML decoder and preserved byte-for-byte;
+the scan never echoes submitted YAML in an error. It recomputes the sha256,
+checks `create`/`update` against the stored snapshot and rejects payloads for
+unknown or unsafe hosts. Pending is stored per host in `pending/<host>.json`;
+same-name rows replace old rows and a re-submit updates the submit time. A
+persisted or merged queue is capped below the 32 MiB service memory limit
+(8 MiB) and is refused before it is read, parsed again or written; an oversized
+result leaves the previous queue intact.
+Submit input itself is capped at 1 MiB. Submit, drop and dispatch hold an
+exclusive per-host lock and use atomic replace with file, rename, directory and
+parent-directory fsync before a mutating request may be sent.
 
 Dispatch is deliberately narrow. A pending file is processed only in the same
 `serve` process that first observed the host asleep and then produced a fresh
 `status` plus a fresh complete export in one round. Startup with an already-awake
 host, or an `unknown`/`unreachable` to `ok` transition, never dispatches. One
 observed wake causes at most one attempt. The center checks the strict machine
-GET immediately before each api-exec, sends the bundle in the exec `stdin`
-field, and accepts only a one-to-one dry-run row set with a valid `plan_id`,
-`phase=plan`, `complete=false`, exit 0, no conflicts/errors, and exact
-action/`disk_sha`/`input_sha` correlation. `unchanged` rows are accepted only
-when both disk and input hashes equal the desired new hash. If an unchanged
-subset remains, the center removes those rows and runs a second dry-run, then
-binds that second plan id to the identical filtered stdin for `--expect-plan`.
-An oversized aggregate (>1 MiB) is blocked before any exec.
+GET immediately before each api-exec, and `serve` rechecks it after status and
+before the separate export exec, so a host that sleeps between the two phases
+never receives the export. A bundle whose aggregate stdin exceeds 1 MiB is
+blocked before any exec. The center accepts only a one-to-one dry-run row set
+with a valid `plan_id`, `phase=plan`, `complete=false`, exit 0, no
+conflicts/errors, and exact action/`disk_sha`/`input_sha` correlation.
+`unchanged` rows are accepted only when both disk and input hashes equal the
+desired new hash. If an unchanged subset remains, the center removes those rows
+and runs a second dry-run, then binds that second plan id to the identical
+filtered stdin for `--expect-plan`. A failed filtered dry-run is logged after
+sanitizing the API detail, while the persisted block reason stays a fixed
+category.
+
+`apply --defer` requires exactly one explicit `--host HOST` (not `all`). After
+the confirmation prompt it rereads the controller gate for every host still
+scheduled for submission; if a host has become eligible for the direct path it
+aborts without enqueueing. The direct path requires an eligible controller
+gate immediately before preview and again after confirmation, before execute.
+If it closes, the command stops without enqueueing.
 
 The center persists an `in_flight` marker before the mutating exec. An unknown
 execute result, exit 1/2/3, invalid reply, CRLF/UTF-8/truncation problem or a

@@ -310,11 +310,19 @@ else
   key="$target.$cmd"
 fi
 mkdir -p "$dir/actual"
+calls=$(grep -F -c "CALL $key" "$dir/$target.argv.log" 2>/dev/null || true)
 {
   echo "CALL $key"
   for arg in "$@"; do printf 'ARG %s\n' "$arg"; done
 } >> "$dir/$target.argv.log"
 base="$dir/$key"
+# A test may provide <key>.<call-index>.stdout/.exit/... to model an answer
+# that changes between calls (for example a gate that closes while the user is
+# confirming). Fall back to the single <key> answer when no sequence exists.
+seq="$base.${calls:-0}"
+if [ -f "$seq.stdout" ] || [ -f "$seq.exit" ] || [ -f "$seq.stderr" ]; then
+  base="$seq"
+fi
 if [ -n "$log_file" ] && [ -f "$base.client_log" ]; then
   cat "$base.client_log" >> "$log_file"
 fi

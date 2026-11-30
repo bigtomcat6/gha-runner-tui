@@ -282,6 +282,22 @@ fn decode_error_envelope(text: &str) -> Option<(String, String)> {
     Some((code.to_string(), message.to_string()))
 }
 
+/// Sanitize an already-captured error string before it is written to the
+/// service log. API non-200 details are normally sanitized by
+/// `exec_status_error`, but a transport error or a test double can still carry
+/// control characters or the process credential; every log path uses this
+/// helper so neither reaches the journal. The bound is deliberately larger
+/// than one envelope field because the message may already include a host
+/// prefix and status code.
+pub(crate) fn sanitize_log_detail(host: &HostConfig, text: &str) -> String {
+    let key = api_key(host).unwrap_or_default();
+    // Bound the input as well as the output: a transport error from a test
+    // double or a future API layer must not make this path allocate the whole
+    // message just to truncate it afterwards.
+    let limited: String = text.chars().take(MAX_ERROR_MESSAGE_CHARS * 4).collect();
+    sanitize_error_field(&limited, &key, MAX_ERROR_MESSAGE_CHARS * 2)
+}
+
 /// Make one untrusted envelope field safe to print in a log line.
 ///
 /// Terminal escape sequences are dropped, other control and bidi/format
