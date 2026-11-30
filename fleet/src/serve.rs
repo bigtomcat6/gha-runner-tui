@@ -1,8 +1,11 @@
-//! `gha-fleet serve`: a read-only status collector.
+//! `gha-fleet serve`: a read-only status collector and the F2 job view worker.
 //!
 //! Each round asks the instabox API whether a machine is running, and only then
 //! runs the node's `status --json --no-github` through api-exec. The answer is
 //! stored as a snapshot; a failed round keeps the previous `last_ok`.
+//!
+//! A separate minute-scale worker maintains `<state_dir>/jobs.json`; it never
+//! changes the slower round above.
 //!
 //! Serve never writes to a node and never runs an apply. It logs only
 //! transitions and the first occurrence of an error.
@@ -20,6 +23,7 @@ use crate::contract::{parse_status_json, ExportOutput, Reachability};
 use crate::defer;
 use crate::gate::{Gate, GateOutcome};
 use crate::hash::sha256_hex;
+use crate::jobs;
 use crate::remote;
 use crate::state::{self, ProfileHash, ProfilesSnapshot, Snapshot, SnapshotAttempt, SnapshotOk};
 use crate::time::{format_rfc3339, now_seconds};
@@ -618,6 +622,9 @@ pub fn run(config: &FleetConfig, interval_seconds: u64) -> i32 {
         interval_seconds,
         config.hosts.len()
     );
+    // F2 is a separate, minute-scale worker. F1's slow collection and the
+    // deferred-apply cadence are unchanged.
+    jobs::spawn_worker(config.clone(), gate.base().to_string());
     let deps = ProdDeps { gate: &gate };
     let mut log = TransitionLog::new();
     let mut wake = WakeTracker::new();

@@ -15,6 +15,7 @@
 #   submit/pending   -> gha-fleet, which owns the state directory and never
 #                       needs journal or credential access.
 #   status --cached  -> gha-fleet, read-only state.
+#   jobs             -> fleet, read-only jobs.json snapshot.
 #
 # Required sudoers entries (replace <ssh-user>, <sha> and <host> with each
 # configured runner host; do not use a wildcard for the whole command line --
@@ -23,6 +24,7 @@
 # full command including every argument must appear on one logical line:
 #   <ssh-user> ALL=(root) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet gate <host>
 #   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet status --cached
+#   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet jobs
 #   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet submit <host>
 #   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet pending
 #   <ssh-user> ALL=(gha-fleet) NOPASSWD: /usr/bin/env -i PATH\=/usr/sbin\:/usr/bin\:/sbin\:/bin HOME\=/nonexistent LC_ALL\=C /opt/gha-fleet/<sha>/gha-fleet --dir /etc/gha-fleet pending <host>
@@ -70,6 +72,10 @@ case "${1-}" in
     status)
         [ "$#" -eq 2 ] && [ "$2" = "--cached" ] || usage
         run_as_user status --cached
+        ;;
+    jobs)
+        [ "$#" -eq 1 ] || usage
+        run_as_user jobs
         ;;
     gate)
         [ "$#" -eq 2 ] || usage

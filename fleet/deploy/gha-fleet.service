@@ -21,6 +21,10 @@ Group=gha-fleet
 # Required (no leading '-'): systemd reads this file as root before dropping
 # privileges, and the unit must fail rather than run the sleep gate without keys.
 EnvironmentFile=/etc/gha-fleet/instabox.env
+# Optional read-only token for the F2 job view. The leading "-" keeps
+# serve running when the file is absent; the binary reads GITHUB_TOKEN
+# only from its inherited environment and never opens this file.
+EnvironmentFile=-/etc/gha-fleet/github.env
 # Bare `serve` uses the default 300-second interval. --dir is written out so
 # the config location does not depend on GHA_FLEET_DIR in the service manager's
 # environment.

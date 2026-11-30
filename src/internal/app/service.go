@@ -51,6 +51,7 @@ type ProfileSnapshot struct {
 type Dashboard struct {
 	SlotHolders       []dockerpkg.ContainerInfo
 	SlotError         *string
+	MaxJobs           *int
 	Config            config.GlobalConfig
 	Profiles          []ProfileSnapshot
 	ProfileErrors     []config.ProfileLoadError
@@ -60,6 +61,9 @@ type Dashboard struct {
 type Service struct {
 	LegacyServiceDir string
 	ConfigPath       string
+	// HostPolicyPath overrides the shared host capacity policy for status.
+	// Empty reads the production default and never changes admission.
+	HostPolicyPath   string
 	Systemd          SystemdClient
 	Docker           DockerClient
 	GitHubForProfile func(config.GlobalConfig, config.Profile) GitHubClient
@@ -75,7 +79,7 @@ func (s Service) LoadDashboard(ctx context.Context) (Dashboard, error) {
 	}
 
 	profiles, profileErrors := s.loadProfiles(cfg)
-	dashboard := Dashboard{Config: cfg, ProfileErrors: profileErrors}
+	dashboard := Dashboard{Config: cfg, ProfileErrors: profileErrors, MaxJobs: loadMaxJobs(s.HostPolicyPath)}
 	if s.Docker == nil {
 		message := "docker client is not configured"
 		dashboard.SlotError = &message
