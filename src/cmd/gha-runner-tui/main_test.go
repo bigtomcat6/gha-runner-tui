@@ -666,16 +666,22 @@ loop: {state_file: %s}
 		t.Fatalf("status wrote profiles: before=%v after=%v", before, after)
 	}
 
-	writeCLIFile(t, policyPath, `{"max_jobs":0}`)
-	code, out, stderr = f.run(t, "status", "--json", "--no-github")
-	var invalid struct {
-		MaxJobs *int `json:"max_jobs"`
-	}
-	if err := json.Unmarshal([]byte(out), &invalid); err != nil || code != 0 || stderr != "" || invalid.MaxJobs != nil {
-		t.Fatalf("invalid policy status=%s code=%d stderr=%q decode=%v", out, code, stderr, err)
-	}
-	if after := snapshotCLIDirectory(t, f.profiles); !reflect.DeepEqual(before, after) {
-		t.Fatalf("invalid-policy status wrote profiles: before=%v after=%v", before, after)
+	for _, policy := range []string{
+		`{"max_jobs":0}`,
+		`{}`,
+		`{"max_jobs":4,"min_docker_free_bytes":1}`,
+	} {
+		writeCLIFile(t, policyPath, policy)
+		code, out, stderr = f.run(t, "status", "--json", "--no-github")
+		var invalid struct {
+			MaxJobs *int `json:"max_jobs"`
+		}
+		if err := json.Unmarshal([]byte(out), &invalid); err != nil || code != 0 || stderr != "" || invalid.MaxJobs != nil {
+			t.Fatalf("policy %s status=%s code=%d stderr=%q decode=%v", policy, out, code, stderr, err)
+		}
+		if after := snapshotCLIDirectory(t, f.profiles); !reflect.DeepEqual(before, after) {
+			t.Fatalf("policy %s status wrote profiles: before=%v after=%v", policy, before, after)
+		}
 	}
 }
 

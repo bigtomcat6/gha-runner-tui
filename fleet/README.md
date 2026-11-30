@@ -267,16 +267,26 @@ Capacity counts live slot holders (`created`, `running`, `restarting`,
 `paused`); stale snapshots, `slot_error`, null `max_jobs`, and unknown or
 missing holder states are never reported as a free slot. A sleeping or cooling
 host keeps its last-known repository/label capability, but is not counted as
-free. A matching profile (fleet or local) must report `service.active` and
-`service.enabled`, and be in admission mode 1 (normal) or mode 2 after its
-`delay_seconds` grace based on the job's GitHub queue time.
+free. On every read of the cached view, `jobs` rechecks the node-status and
+machine-observation ages instead of trusting the recorded fresh flag, and an
+F1 attempt that is newer than its `last_ok` and not `ok` (including `asleep`)
+makes that capacity unknown while the last-known profiles remain. A matching
+profile (fleet or local) must report `service.active` and `service.enabled`.
+Mode 1 (normal) can be eligible for a free slot. Mode 2 (delayed) is always
+shown as delayed with the job's GitHub queue age and configured delay, because
+the node's per-job grace starts when the node first sees the job and cannot be
+proven from GitHub timestamps; without local evidence it is never shown as
+ready or free.
 
 A running job maps to a host only when the status snapshot has the job's repo
 and either the exact holder runner name or one unambiguous
 `<runner_name_prefix>-YYYYMMDD-HHMMSS` match. Collisions are shown as ambiguous
 rather than guessed. Cooldown is shown only from verified Instabox
-`cooldownUntil`/`cooldownReason` fields on a non-running machine; a running
-machine stays awake even if the platform also publishes cooldown metadata.
+`cooldownUntil`/`cooldownReason` fields on a non-running machine. A nonempty
+`cooldownReason` blocks even when `cooldownUntil` is absent or already past; an
+expiry is displayed only while it is still in the future. A running machine
+stays awake and overrides cooldown metadata, matching the existing controller
+semantics.
 
 GitHub responses are conditional (`If-None-Match`; a 304 reuses the parsed
 page), and rate-limit handling slows to five minutes below 1000 remaining and
@@ -285,9 +295,13 @@ previous jobs and the previous last-success timestamp; it never turns into an
 empty result. The poller reads only `actions/runs?status=queued` and
 `actions/runs?status=in_progress`; it deliberately does not add a separate
 `pending` run filter, so a job whose run is still pending may not appear until
-GitHub moves the run to queued or in-progress. The current poller does not
-expose the owning `run_id`, so a job carrying a numeric `run-<id>` label is
-shown but is not claimed eligible for a host.
+GitHub moves the run to queued or in-progress. The poller keeps the
+authoritative owning run ID from the run listing that already drove the jobs
+request. A job is eligible only when it carries exactly one canonical numeric
+`run-<id>` label equal to its positive run ID; a mismatched, noncanonical,
+multiple, or snapshot without a run ID is not eligible. Older snapshots without
+the field are treated as unknown rather than guessed. Nonnumeric `run-*`
+labels are ordinary exact labels, like the Go runner.
 
 ## Center wrapper and least privilege
 

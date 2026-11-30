@@ -72,6 +72,7 @@ fn machine(kind: MachineKind, now: i64) -> MachineView {
 fn running_job() -> GithubJob {
     GithubJob {
         id: 11,
+        run_id: Some(1),
         repo: "me/app".into(),
         workflow: "ci".into(),
         name: "build".into(),
@@ -86,6 +87,7 @@ fn running_job() -> GithubJob {
 fn queued_job() -> GithubJob {
     GithubJob {
         id: 12,
+        run_id: Some(2),
         repo: "me/app".into(),
         workflow: "ci".into(),
         name: "test".into(),
@@ -150,6 +152,93 @@ fn jobs_prints_running_mapping_and_queued_eligibility() {
     assert!(text.contains("snapshot:"), "{text}");
     assert!(!text.contains("token is not configured"), "{text}");
     assert!(!text.contains("(not available)"), "{text}");
+}
+
+#[test]
+fn cached_jobs_recheck_node_and_machine_age_at_read_time() {
+    let env = TestEnv::new(vec![FakeHost::new("s1"), FakeHost::new("s2")]);
+    let now = now();
+    // s1's recorded stale=false and free slot are older than three serve
+    // periods at read time.
+    let mut s1_status = status(now - 1000, 1, 0, false);
+    s1_status.profiles = vec![profile("alpha")];
+    // s2's node status is fresh, but the machine observation is old.
+    let mut s2_status = status(now, 1, 0, false);
+    s2_status.profiles = vec![profile("alpha")];
+    let snapshot = JobsSnapshot {
+        version: SNAPSHOT_VERSION,
+        observed_at: format_rfc3339(now),
+        github: GithubView {
+            token_configured: true,
+            jobs: vec![queued_job()],
+            last_success_at: Some(format_rfc3339(now)),
+            ..GithubView::default()
+        },
+        hosts: vec![
+            HostView {
+                name: "s1".into(),
+                machine: machine(MachineKind::Running, now),
+                status: s1_status,
+            },
+            HostView {
+                name: "s2".into(),
+                machine: machine(MachineKind::Running, now - 1000),
+                status: s2_status,
+            },
+        ],
+    };
+    write(&snapshot, &env);
+
+    let output = env.run_yes(&["jobs"], &[]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("s1: awake; status stale, not free"), "{text}");
+    assert!(
+        text.contains("s2: unknown (machine state observation is stale"),
+        "{text}"
+    );
+    assert!(!text.contains("free 1/1"), "{text}");
+}
+
+#[test]
+fn delayed_mode_is_reported_unverified_not_ready() {
+    let env = TestEnv::new(vec![FakeHost::new("s1")]);
+    let now = now();
+    let mut delayed = profile("alpha");
+    delayed.admission_mode = Some(2);
+    delayed.delay_seconds = Some(300);
+    let mut job = queued_job();
+    job.queued_at = Some(format_rfc3339(now - 400));
+    let snapshot = JobsSnapshot {
+        version: SNAPSHOT_VERSION,
+        observed_at: format_rfc3339(now),
+        github: GithubView {
+            token_configured: true,
+            jobs: vec![job],
+            last_success_at: Some(format_rfc3339(now)),
+            ..GithubView::default()
+        },
+        hosts: vec![HostView {
+            name: "s1".into(),
+            machine: machine(MachineKind::Running, now),
+            status: HostStatusView {
+                observed_at: Some(format_rfc3339(now)),
+                max_jobs: Some(1),
+                occupied: Some(0),
+                free: Some(1),
+                profiles: vec![delayed],
+                ..HostStatusView::default()
+            },
+        }],
+    };
+    write(&snapshot, &env);
+
+    let output = env.run_yes(&["jobs"], &[]);
+    assert_eq!(code(&output), 0, "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("delayed; queue age 40"), "{text}");
+    assert!(text.contains("local readiness unverified"), "{text}");
+    assert!(!text.contains("free 1/1"), "{text}");
 }
 
 #[test]

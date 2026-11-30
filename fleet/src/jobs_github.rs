@@ -73,6 +73,12 @@ const MAX_LINK_HEADER_BYTES: usize = 8 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubJob {
     pub id: u64,
+    /// The workflow run that owns this job. It comes from the same run listing
+    /// that already drives the jobs request, so it is authoritative. Older
+    /// snapshots do not have it; `None` means a numeric `run-<id>` label cannot
+    /// be verified.
+    #[serde(default)]
+    pub run_id: Option<u64>,
     pub repo: String,
     pub workflow: String,
     pub name: String,
@@ -324,7 +330,7 @@ impl JobPoller {
             }
             for run in runs.values() {
                 let url = jobs_url(&self.base, repo, run.id);
-                for job in self.fetch_jobs(&url, repo, run.workflow.as_deref(), now)? {
+                for job in self.fetch_jobs(&url, repo, run.id, run.workflow.as_deref(), now)? {
                     let key = (job.repo.clone(), job.id);
                     if !jobs.contains_key(&key) && jobs.len() >= MAX_JOBS_PER_SCAN {
                         return Err(format!(
@@ -360,7 +366,7 @@ impl JobPoller {
             if !seen.insert(url.clone()) {
                 return Err(format!("GitHub pagination for {repo} repeats a page URL"));
             }
-            let page = self.fetch_page(&url, PageKind::Runs, repo, None, now)?;
+            let page = self.fetch_page(&url, PageKind::Runs, repo, 0, None, now)?;
             let PagePayload::Runs(page_runs) = page.payload else {
                 return Err("GitHub returned a mismatched cached page".into());
             };
@@ -384,6 +390,7 @@ impl JobPoller {
         &mut self,
         first_url: &str,
         repo: &str,
+        run_id: u64,
         run_workflow: Option<&str>,
         now: SystemTime,
     ) -> Result<Vec<GithubJob>, String> {
@@ -394,7 +401,7 @@ impl JobPoller {
             if !seen.insert(url.clone()) {
                 return Err(format!("GitHub pagination for {repo} repeats a page URL"));
             }
-            let page = self.fetch_page(&url, PageKind::Jobs, repo, run_workflow, now)?;
+            let page = self.fetch_page(&url, PageKind::Jobs, repo, run_id, run_workflow, now)?;
             let PagePayload::Jobs(page_jobs) = page.payload else {
                 return Err("GitHub returned a mismatched cached page".into());
             };
@@ -421,6 +428,7 @@ impl JobPoller {
         url: &str,
         kind: PageKind,
         repo: &str,
+        run_id: u64,
         run_workflow: Option<&str>,
         now: SystemTime,
     ) -> Result<Page, String> {
@@ -502,7 +510,7 @@ impl JobPoller {
         let next = next_link(&links, &self.base, repo)?;
         let payload = match kind {
             PageKind::Runs => PagePayload::Runs(decode_runs(text)?),
-            PageKind::Jobs => PagePayload::Jobs(decode_jobs(text, repo, run_workflow)?),
+            PageKind::Jobs => PagePayload::Jobs(decode_jobs(text, repo, run_id, run_workflow)?),
         };
         self.store_page(
             url.to_string(),
@@ -710,7 +718,7 @@ impl PagePayload {
             PagePayload::Jobs(jobs) => jobs
                 .iter()
                 .map(|job| {
-                    128 + job.repo.len()
+                    136 + job.repo.len()
                         + job.workflow.len()
                         + job.name.len()
                         + job
@@ -1068,6 +1076,7 @@ fn decode_runs(text: &str) -> Result<Vec<RunSummary>, String> {
 fn decode_jobs(
     text: &str,
     repo: &str,
+    run_id: u64,
     run_workflow: Option<&str>,
 ) -> Result<Vec<GithubJob>, String> {
     let value: Value =
@@ -1121,6 +1130,7 @@ fn decode_jobs(
             .to_string();
         jobs.push(GithubJob {
             id,
+            run_id: Some(run_id),
             repo: repo.to_string(),
             workflow,
             name: name.to_string(),
@@ -1632,7 +1642,9 @@ mod tests {
         let test = jobs.iter().find(|job| job.id == 9002).unwrap();
         assert_eq!(build.status, JobStatus::InProgress);
         assert_eq!(build.workflow, "Deploy");
+        assert_eq!(build.run_id, Some(502));
         assert_eq!(test.workflow, "CI");
+        assert_eq!(test.run_id, Some(502));
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
         assert!(requests[1].path.contains("page=2"), "{}", requests[1].path);
@@ -1812,6 +1824,7 @@ mod tests {
         assert!(jobs.iter().all(|job| job.repo == "acme/app"));
         let build = jobs.iter().find(|job| job.id == 1).unwrap();
         assert_eq!(build.workflow, "CI");
+        assert_eq!(build.run_id, Some(501));
         assert_eq!(build.queued_at.as_deref(), Some("2026-11-30T10:00:00Z"));
         assert_eq!(build.status, JobStatus::Queued);
         let run = jobs.iter().find(|job| job.id == 2).unwrap();
@@ -1819,17 +1832,48 @@ mod tests {
         assert_eq!(run.started_at.as_deref(), Some("2026-11-30T10:01:00Z"));
         assert_eq!(run.queued_at.as_deref(), Some("2026-11-30T10:00:30Z"));
         assert_eq!(run.runner_name.as_deref(), Some("tokyo-s1-1"));
+        assert_eq!(run.run_id, Some(501));
         let fallback = jobs.iter().find(|job| job.id == 5).unwrap();
         assert_eq!(fallback.workflow, "CI");
         assert_eq!(fallback.queued_at, None);
+        assert_eq!(fallback.run_id, Some(501));
         let deploy = jobs.iter().find(|job| job.id == 6).unwrap();
         assert_eq!(deploy.workflow, "Deploy");
+        assert_eq!(deploy.run_id, Some(502));
         assert!(jobs.iter().all(|job| job.id != 3 && job.id != 4));
 
         let encoded = serde_json::to_string(&jobs).unwrap();
         assert!(encoded.contains("\"in_progress\""), "{encoded}");
         let decoded: Vec<GithubJob> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, jobs);
+    }
+
+    #[test]
+    fn older_snapshots_without_a_run_id_decode_as_unknown() {
+        let old: GithubJob = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "repo": "acme/app",
+            "workflow": "CI",
+            "name": "build",
+            "status": "queued",
+            "labels": ["self-hosted", "run-42"],
+            "runner_name": null,
+            "started_at": null,
+            "queued_at": "2026-11-30T10:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(old.run_id, None);
+        let run_id: GithubJob = serde_json::from_value(serde_json::json!({
+            "id": 8,
+            "run_id": 42,
+            "repo": "acme/app",
+            "workflow": "CI",
+            "name": "build",
+            "status": "queued",
+            "labels": ["self-hosted", "run-42"]
+        }))
+        .unwrap();
+        assert_eq!(run_id.run_id, Some(42));
     }
 
     #[test]

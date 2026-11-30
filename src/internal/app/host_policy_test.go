@@ -14,8 +14,13 @@ func TestLoadMaxJobs(t *testing.T) {
 		want *int
 	}{
 		{"absent", "", ptr(1)},
-		{"empty object", "{}", ptr(1)},
+		{"empty object", "{}", nil},
 		{"configured", `{"max_jobs":4}`, ptr(4)},
+		{"configured disk policy", `{"max_jobs":4,"docker_root_dir":"/data/docker","docker_reclaim_below_bytes":1}`, ptr(4)},
+		{"disk threshold without root", `{"max_jobs":4,"min_docker_free_bytes":1}`, nil},
+		{"relative docker root", `{"max_jobs":4,"docker_root_dir":"data/docker"}`, nil},
+		{"reclaim labels without threshold", `{"max_jobs":4,"docker_reclaim_labels":["com.example.ci"]}`, nil},
+		{"negative root floor", `{"max_jobs":4,"min_root_free_bytes":-1}`, nil},
 		{"low", `{"max_jobs":0}`, nil},
 		{"high", `{"max_jobs":65}`, nil},
 		{"fractional", `{"max_jobs":4.5}`, nil},

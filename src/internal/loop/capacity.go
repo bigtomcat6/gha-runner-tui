@@ -51,10 +51,24 @@ type hostPolicy struct {
 	DockerReclaimLabels []string `json:"docker_reclaim_labels"`
 }
 
-// readHostPolicy returns exists=false (and the legacy single-job capacity)
-// when no policy file is present.
+// HostMaxJobs reports the admission capacity of the shared host policy at
+// path. A missing policy keeps the legacy single-job capacity; an unreadable
+// or invalid policy is an error rather than a claimed capacity.
+func HostMaxJobs(path string) (int, error) {
+	policy, _, err := loadHostPolicy(path)
+	if err != nil {
+		return 0, err
+	}
+	return policy.MaxJobs, nil
+}
+
 func (s *Supervisor) readHostPolicy() (hostPolicy, bool, error) {
-	path := s.HostPolicyPath
+	return loadHostPolicy(s.HostPolicyPath)
+}
+
+// loadHostPolicy returns exists=false (and the legacy single-job capacity)
+// when no policy file is present.
+func loadHostPolicy(path string) (hostPolicy, bool, error) {
 	if path == "" {
 		path = "/etc/gha-runner-tui/host-policy.json"
 	}

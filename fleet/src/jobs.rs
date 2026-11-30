@@ -29,6 +29,10 @@ pub const INTERVAL_SECONDS: u64 = 60;
 pub const SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_FILE: &str = "jobs.json";
 const GITHUB_STALE_SECONDS: i64 = 3 * 60;
+/// The F2 worker probes the machine every minute. An older machine observation
+/// cannot justify a free slot, though it can still describe last-known
+/// asleep/cooling capability.
+const MACHINE_STALE_SECONDS: i64 = 3 * INTERVAL_SECONDS as i64;
 
 const MAX_PROFILES_PER_HOST: usize = 256;
 const MAX_HOLDERS_PER_HOST: usize = 256;
@@ -475,9 +479,14 @@ fn status_view(snapshot: &state::Snapshot, now: i64, stale_after: i64) -> HostSt
         };
     };
     let observed_at = parse_rfc3339(&ok.observed_at);
-    let stale = observed_at
+    let too_old = observed_at
         .map(|observed| now.saturating_sub(observed) > stale_after)
         .unwrap_or(true);
+    // F1 keeps `last_ok` across failed rounds. A newer asleep/unknown/error
+    // attempt means the last successful status is not current, even while it is
+    // still inside the age window: its capacity cannot be trusted. The profiles
+    // remain available as last-known asleep/cooling capability.
+    let stale = too_old || newer_non_ok_attempt(snapshot, &ok.observed_at);
     let Some(status) = ok.status.as_ref() else {
         return HostStatusView {
             observed_at: Some(ok.observed_at.clone()),
@@ -487,6 +496,19 @@ fn status_view(snapshot: &state::Snapshot, now: i64, stale_after: i64) -> HostSt
         };
     };
     parse_node_status(status, Some(ok.observed_at.clone()), stale)
+}
+
+fn newer_non_ok_attempt(snapshot: &state::Snapshot, last_ok_at: &str) -> bool {
+    let Some(attempt) = snapshot.last_attempt.as_ref() else {
+        return false;
+    };
+    if attempt.reachability == "ok" {
+        return false;
+    }
+    match (parse_rfc3339(&attempt.at), parse_rfc3339(last_ok_at)) {
+        (Some(attempt_at), Some(ok_at)) => attempt_at > ok_at,
+        _ => false,
+    }
 }
 
 fn parse_node_status(status: &Value, observed_at: Option<String>, stale: bool) -> HostStatusView {
@@ -797,16 +819,23 @@ fn decode_machine(value: &Value, machine_id: &str, now: i64, observed_at: String
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| clean_text(value, MAX_TEXT_CHARS));
-    let cooldown_epoch = cooldown_until.as_deref().and_then(parse_rfc3339);
-    let future_cooldown = cooldown_epoch.map(|until| until > now).unwrap_or(false);
-
     let kind = if state == "running" {
         // A running machine is awake regardless of cooldown metadata. Some
         // platforms publish a cooldown for the next stop; that is not evidence
         // that this run is unavailable now.
         MachineKind::Running
-    } else if future_cooldown || (cooldown_until.is_none() && cooldown_reason.is_some()) {
+    } else if cooldown_reason.is_some() {
+        // The controller blocks on any nonempty reason, even when
+        // cooldownUntil is absent, invalid or already past.
         MachineKind::Cooling
+    } else if let Some(until) = cooldown_until.as_deref() {
+        match parse_rfc3339(until) {
+            // The controller refuses to act on an unreadable expiry, so it
+            // cannot prove that cooldown has passed.
+            None => MachineKind::Cooling,
+            Some(epoch) if epoch > now => MachineKind::Cooling,
+            Some(_) => MachineKind::Asleep,
+        }
     } else {
         MachineKind::Asleep
     };
@@ -862,10 +891,12 @@ fn numeric_run_suffix(label: &str) -> Option<&str> {
 }
 
 /// Exact label matching: every ordinary label must be in the profile's labels
-/// (case-insensitively), `self-hosted` is always implicit, and numeric
-/// `run-<id>` labels are only considered when they are canonical. The current
-/// GitHub poller does not expose the owning `run_id`, so a run-targeted job is
-/// reported as unverifiable rather than guessed.
+/// (case-insensitively), `self-hosted` is always implicit, and a numeric
+/// `run-<id>` label is accepted only when it is the one canonical tag for the
+/// job's authoritative positive `run_id`. Nonnumeric `run-*` labels are
+/// ordinary labels, exactly like the Go runner. An older snapshot without a
+/// run id cannot verify a numeric tag and is reported as such rather than
+/// guessed.
 fn profile_matches_job(profile: &ProfileView, job: &GithubJob) -> ProfileMatch {
     let Some(repo) = profile.repo.as_deref() else {
         return ProfileMatch::NoRepo;
@@ -897,14 +928,20 @@ fn profile_matches_job(profile: &ProfileView, job: &GithubJob) -> ProfileMatch {
     if numeric.len() != 1 {
         return ProfileMatch::LabelMismatch;
     }
+    let Some(run_id) = job.run_id.filter(|id| *id > 0) else {
+        return ProfileMatch::RunIdUnavailable;
+    };
     let digits = numeric[0];
     let Ok(id) = digits.parse::<u64>() else {
         return ProfileMatch::LabelMismatch;
     };
-    if id == 0 || id.to_string() != digits {
+    // Numeric run labels never fall back to the ordinary allowlist: a
+    // mismatched, noncanonical or nonpositive tag stays invalid even if the
+    // profile lists that exact text.
+    if id != run_id || id.to_string() != digits {
         return ProfileMatch::LabelMismatch;
     }
-    ProfileMatch::RunIdUnavailable
+    ProfileMatch::Match
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,7 +1002,7 @@ pub fn host_eligibility(host: &HostView, job: &GithubJob, now: i64) -> Eligibili
             if capable {
                 return match host.machine.kind {
                     MachineKind::Cooling => Eligibility::CoolingCapable {
-                        until: host.machine.cooldown_until.clone(),
+                        until: future_cooldown(&host.machine, now),
                     },
                     _ => Eligibility::AsleepCapable,
                 };
@@ -1025,19 +1062,16 @@ pub fn host_eligibility(host: &HostView, job: &GithubJob, now: i64) -> Eligibili
                 }
             }
             Some(2) => {
+                // Delayed mode starts its per-job grace when the node first
+                // sees the job, not when GitHub queued it. Queue age can never
+                // prove local readiness, so keep the profile eligible in
+                // principle but never claim a free slot from this alone.
                 let delay = profile.delay_seconds.unwrap_or(60);
                 let age = job
                     .queued_at
                     .as_deref()
                     .and_then(parse_rfc3339)
                     .map(|queued| now.saturating_sub(queued));
-                if age.unwrap_or(0) >= delay as i64 {
-                    return Eligibility::Eligible {
-                        profile: profile.name.clone(),
-                        free,
-                        max,
-                    };
-                }
                 delayed = Some(Eligibility::Delayed { age, delay });
             }
             _ => inactive = true,
@@ -1060,6 +1094,20 @@ fn profile_looks_capable(profile: &ProfileView) -> bool {
         && profile.service_enabled
         && profile.loop_state.as_deref() != Some("failed")
         && !matches!(profile.admission_mode, Some(0) | None)
+}
+
+/// A published expiry is only displayed while it is still in the future. A
+/// nonempty reason blocks independently of the timestamp.
+fn future_cooldown(machine: &MachineView, now: i64) -> Option<String> {
+    machine
+        .cooldown_until
+        .as_deref()
+        .filter(|until| {
+            parse_rfc3339(until)
+                .map(|epoch| epoch > now)
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
 }
 
 /// Exact holder names win. Without one, only a unambiguous
@@ -1181,15 +1229,50 @@ pub fn command(config: &FleetConfig) -> i32 {
             eprintln!("{}: {message}", env!("CARGO_PKG_NAME"));
             1
         }
-        Ok(Some(snapshot)) => {
-            print_job_view(&snapshot);
+        Ok(Some(mut snapshot)) => {
+            let now = now_seconds();
+            let stale_after =
+                crate::serve::stale_after_seconds(state::load_serve_interval(&config.state_dir));
+            refresh_cached_hosts(&mut snapshot, now, stale_after);
+            print_job_view(&snapshot, now);
             0
         }
     }
 }
 
-fn print_job_view(snapshot: &JobsSnapshot) {
-    let now = now_seconds();
+/// `jobs` may read a snapshot long after the F2 worker wrote it. Recheck both
+/// the node-status age and the machine-probe age instead of trusting the
+/// `stale`/`free` values recorded at collection time. Profiles stay intact so
+/// an asleep/cooling host still shows last-known capability; only current
+/// capacity becomes unknown.
+fn refresh_cached_hosts(snapshot: &mut JobsSnapshot, now: i64, stale_after: i64) {
+    for host in &mut snapshot.hosts {
+        let status_stale = timestamp_age(host.status.observed_at.as_deref(), now)
+            .map(|age| age > stale_after)
+            .unwrap_or(true);
+        if status_stale {
+            host.status.stale = true;
+            host.status.free = None;
+            host.status.capacity_error.get_or_insert_with(|| {
+                "node status snapshot is stale; not claiming a free slot".into()
+            });
+        }
+        let machine_stale = timestamp_age(Some(host.machine.observed_at.as_str()), now)
+            .map(|age| age > MACHINE_STALE_SECONDS)
+            .unwrap_or(true);
+        if machine_stale {
+            // Keep the last-known kind/profiles: asleep/cooling capability is
+            // a separate, historical classification. A running machine whose
+            // probe is old has no current evidence for a free slot.
+            host.status.free = None;
+            host.status.capacity_error.get_or_insert_with(|| {
+                "machine state observation is stale; capacity is unknown".into()
+            });
+        }
+    }
+}
+
+fn print_job_view(snapshot: &JobsSnapshot, now: i64) {
     let github = &snapshot.github;
     let has_success = github.last_success_at.is_some();
     let data_available = has_success || !github.jobs.is_empty();
@@ -1343,7 +1426,12 @@ fn print_queued(snapshot: &JobsSnapshot, now: i64, data_available: bool) {
                     .any(|profile| profile_repo_matches(profile, job))
             });
             if repo_known && has_numeric_run_label(job) {
-                hosts.push("no eligible host (run id not exposed by the GitHub poller)".into());
+                let reason = if job.run_id.filter(|id| *id > 0).is_some() {
+                    "run-targeted job; no matching runner"
+                } else {
+                    "run id unknown in this snapshot"
+                };
+                hosts.push(format!("no eligible host ({reason})"));
             } else {
                 hosts.push("no matching fleet profile".into());
             }
@@ -1375,7 +1463,7 @@ fn describe_eligibility(eligibility: &Eligibility) -> String {
             let age = age
                 .map(|age| format!("{}s", age.max(0)))
                 .unwrap_or_else(|| "?".into());
-            format!("delayed {age}/{delay}s")
+            format!("delayed; queue age {age}, delay {delay}s, local readiness unverified")
         }
         Eligibility::Stale => "awake; status stale, not free".into(),
         Eligibility::RunIdUnavailable => "run-targeted; run id not available".into(),
@@ -1477,9 +1565,28 @@ mod tests {
         }
     }
 
+    fn f2_status() -> Value {
+        json!({
+            "max_jobs": 2,
+            "slot_error": null,
+            "slot_holders": [],
+            "profiles": [{
+                "name": "alpha",
+                "repo": "me/app",
+                "runner_name_prefix": "alpha",
+                "labels": ["linux"],
+                "managed_by": "fleet",
+                "service": {"active": "active", "enabled": true},
+                "admission": {"mode": 1, "delay_seconds": 60},
+                "loop": {"state": "sleeping"}
+            }]
+        })
+    }
+
     fn job(labels: &[&str], repo: &str) -> GithubJob {
         GithubJob {
             id: 7,
+            run_id: None,
             repo: repo.into(),
             workflow: "ci".into(),
             name: "build".into(),
@@ -1515,38 +1622,92 @@ mod tests {
     }
 
     #[test]
-    fn numeric_run_labels_are_not_guessed_without_the_owning_run_id() {
-        let profile = profile("alpha", "me/app", &["linux"]);
+    fn canonical_run_label_matches_only_the_owning_positive_run_id() {
+        let alpha = profile("alpha", "me/app", &["linux"]);
+        let mut target = job(&["self-hosted", "linux", "run-42"], "me/app");
+        target.run_id = Some(42);
+        assert_eq!(profile_matches_job(&alpha, &target), ProfileMatch::Match);
+
+        // Labels are case-insensitive like ordinary labels.
+        target.labels[2] = "RUN-42".into();
+        assert_eq!(profile_matches_job(&alpha, &target), ProfileMatch::Match);
+
+        // Only the canonical spelling of the owning positive id is accepted.
+        target.labels[2] = "run-0042".into();
         assert_eq!(
-            profile_matches_job(
-                &profile,
-                &job(&["self-hosted", "linux", "run-42"], "me/app")
-            ),
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::LabelMismatch
+        );
+        target.labels[2] = "run-0".into();
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::LabelMismatch
+        );
+        target.labels[2] = "run-43".into();
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::LabelMismatch
+        );
+        target.labels[2] = "run-99999999999999999999".into();
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::LabelMismatch
+        );
+
+        // A missing run id (older snapshot) cannot verify a numeric tag.
+        target.labels[2] = "run-42".into();
+        target.run_id = None;
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
             ProfileMatch::RunIdUnavailable
         );
-        // A nonnumeric run-* label is just another ordinary label.
+        target.run_id = Some(0);
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::RunIdUnavailable
+        );
+
+        // More than one numeric tag is always invalid.
+        target.run_id = Some(42);
+        target.labels = vec!["self-hosted".into(), "run-42".into(), "run-43".into()];
+        assert_eq!(
+            profile_matches_job(&alpha, &target),
+            ProfileMatch::LabelMismatch
+        );
+
+        // A nonnumeric run-* label is just another ordinary exact label.
         assert_eq!(
             profile_matches_job(
-                &profile,
+                &alpha,
                 &job(&["self-hosted", "linux", "run-nightly"], "me/app")
             ),
+            ProfileMatch::LabelMismatch
+        );
+        let nightly = profile("alpha", "me/app", &["linux", "run-nightly"]);
+        assert_eq!(
+            profile_matches_job(
+                &nightly,
+                &job(&["self-hosted", "linux", "run-nightly"], "me/app")
+            ),
+            ProfileMatch::Match
+        );
+        let bare = profile("alpha", "me/app", &["linux", "run-"]);
+        assert_eq!(
+            profile_matches_job(&bare, &job(&["self-hosted", "linux", "run-"], "me/app")),
+            ProfileMatch::Match
+        );
+
+        // Numeric tags never fall back to the profile allowlist.
+        let allowlisted = profile("alpha", "me/app", &["linux", "run-0042"]);
+        let mut noncanonical = job(&["self-hosted", "linux", "run-0042"], "me/app");
+        noncanonical.run_id = Some(42);
+        assert_eq!(
+            profile_matches_job(&allowlisted, &noncanonical),
             ProfileMatch::LabelMismatch
         );
         assert_eq!(numeric_run_suffix("RUN-42"), Some("42"));
         assert_eq!(numeric_run_suffix("éé"), None);
         assert_eq!(numeric_run_suffix("run-"), None);
-        // Noncanonical or multiple numeric tags are invalid, not run-scoped.
-        assert_eq!(
-            profile_matches_job(&profile, &job(&["self-hosted", "run-0042"], "me/app")),
-            ProfileMatch::LabelMismatch
-        );
-        assert_eq!(
-            profile_matches_job(
-                &profile,
-                &job(&["self-hosted", "run-42", "run-43"], "me/app")
-            ),
-            ProfileMatch::LabelMismatch
-        );
     }
 
     #[test]
@@ -1603,28 +1764,55 @@ mod tests {
     }
 
     #[test]
-    fn delayed_mode_uses_the_queued_age_and_never_claims_before_the_delay() {
+    fn delayed_mode_never_claims_readiness_from_github_queue_age() {
         let mut delayed = profile("alpha", "me/app", &["linux"]);
         delayed.admission_mode = Some(2);
         delayed.delay_seconds = Some(300);
         let queued = job(&["self-hosted", "linux"], "me/app");
-        let host = host(
+        let running = host(
             "s1",
             MachineKind::Running,
             fresh_status(vec![delayed.clone()], 1, 0),
         );
         assert_eq!(
-            host_eligibility(&host, &queued, NOW),
+            host_eligibility(&running, &queued, NOW),
             Eligibility::Delayed {
                 age: Some(120),
                 delay: 300
             }
         );
 
+        // The node's per-job grace starts when the node sees the job. Even a
+        // GitHub queue age beyond the configured delay is not local evidence.
         let mut old = queued.clone();
         old.queued_at = Some(format_rfc3339(NOW - 301));
+        assert_eq!(
+            host_eligibility(&running, &old, NOW),
+            Eligibility::Delayed {
+                age: Some(301),
+                delay: 300
+            }
+        );
         assert!(matches!(
-            host_eligibility(&host, &old, NOW),
+            host_eligibility(&running, &old, NOW),
+            Eligibility::Delayed { .. }
+        ));
+        let text = describe_eligibility(&host_eligibility(&running, &old, NOW));
+        assert!(text.contains("delayed"), "{text}");
+        assert!(text.contains("queue age 301s"), "{text}");
+        assert!(text.contains("unverified"), "{text}");
+        assert!(!text.contains("free"), "{text}");
+
+        // A normal-mode profile on the same host still supplies local evidence.
+        let mut normal = delayed.clone();
+        normal.admission_mode = Some(1);
+        let ready = host(
+            "s1",
+            MachineKind::Running,
+            fresh_status(vec![delayed, normal], 1, 0),
+        );
+        assert!(matches!(
+            host_eligibility(&ready, &old, NOW),
             Eligibility::Eligible { .. }
         ));
     }
@@ -1651,6 +1839,116 @@ mod tests {
             host_eligibility(&cooling, &job, NOW),
             Eligibility::CoolingCapable { .. }
         ));
+    }
+
+    #[test]
+    fn newer_non_ok_attempt_invalidates_capacity_but_keeps_last_known_profiles() {
+        let ok = state::SnapshotOk {
+            observed_at: format_rfc3339(NOW - 10),
+            status: Some(f2_status()),
+        };
+        for reachability in ["asleep", "unreachable", "unknown", "error"] {
+            let snapshot = state::Snapshot {
+                last_ok: Some(ok.clone()),
+                last_attempt: Some(state::SnapshotAttempt {
+                    at: format_rfc3339(NOW - 5),
+                    reachability: reachability.into(),
+                    error: Some("not fresh".into()),
+                }),
+            };
+            let view = status_view(&snapshot, NOW, 900);
+            assert!(view.stale, "{reachability}");
+            assert_eq!(view.free, None, "{reachability}");
+            assert!(view.capacity_error.is_some(), "{reachability}");
+            assert_eq!(view.max_jobs, Some(2), "{reachability}");
+            assert_eq!(view.profiles.len(), 1, "{reachability}");
+        }
+
+        // An older non-ok observation is history, not evidence that the newer
+        // successful status is stale.
+        let snapshot = state::Snapshot {
+            last_ok: Some(ok.clone()),
+            last_attempt: Some(state::SnapshotAttempt {
+                at: format_rfc3339(NOW - 20),
+                reachability: "asleep".into(),
+                error: Some("old sleep".into()),
+            }),
+        };
+        let view = status_view(&snapshot, NOW, 900);
+        assert!(!view.stale);
+        assert_eq!(view.free, Some(2));
+
+        // A newer ok attempt leaves the successful status current.
+        let snapshot = state::Snapshot {
+            last_ok: Some(ok),
+            last_attempt: Some(state::SnapshotAttempt {
+                at: format_rfc3339(NOW - 5),
+                reachability: "ok".into(),
+                error: None,
+            }),
+        };
+        let view = status_view(&snapshot, NOW, 900);
+        assert!(!view.stale);
+        assert_eq!(view.free, Some(2));
+    }
+
+    #[test]
+    fn cached_read_rechecks_node_and_machine_age() {
+        let job = job(&["self-hosted", "linux"], "me/app");
+        let profiles = vec![profile("alpha", "me/app", &["linux"])];
+
+        let mut old_status = fresh_status(profiles.clone(), 1, 0);
+        old_status.observed_at = Some(format_rfc3339(NOW - 1000));
+        let mut snapshot = JobsSnapshot {
+            hosts: vec![host("s1", MachineKind::Running, old_status)],
+            ..JobsSnapshot::default()
+        };
+        refresh_cached_hosts(&mut snapshot, NOW, 900);
+        assert!(snapshot.hosts[0].status.stale);
+        assert_eq!(snapshot.hosts[0].status.free, None);
+        assert_eq!(snapshot.hosts[0].status.profiles.len(), 1);
+        assert_eq!(
+            host_eligibility(&snapshot.hosts[0], &job, NOW),
+            Eligibility::Stale
+        );
+
+        let mut old_machine = host(
+            "s2",
+            MachineKind::Running,
+            fresh_status(profiles.clone(), 1, 0),
+        );
+        old_machine.machine.observed_at = format_rfc3339(NOW - 1000);
+        let mut snapshot = JobsSnapshot {
+            hosts: vec![old_machine],
+            ..JobsSnapshot::default()
+        };
+        refresh_cached_hosts(&mut snapshot, NOW, 900);
+        assert!(!snapshot.hosts[0].status.stale);
+        assert_eq!(snapshot.hosts[0].status.free, None);
+        assert!(snapshot.hosts[0]
+            .status
+            .capacity_error
+            .as_deref()
+            .unwrap()
+            .contains("machine state observation is stale"));
+        assert!(matches!(
+            host_eligibility(&snapshot.hosts[0], &job, NOW),
+            Eligibility::Unknown(message) if message.contains("machine state observation is stale")
+        ));
+
+        // Last-known asleep capability survives an old machine probe, but it
+        // still never becomes free.
+        let mut asleep = host("s3", MachineKind::Asleep, fresh_status(profiles, 1, 0));
+        asleep.machine.observed_at = format_rfc3339(NOW - 1000);
+        let mut snapshot = JobsSnapshot {
+            hosts: vec![asleep],
+            ..JobsSnapshot::default()
+        };
+        refresh_cached_hosts(&mut snapshot, NOW, 900);
+        assert_eq!(
+            host_eligibility(&snapshot.hosts[0], &job, NOW),
+            Eligibility::AsleepCapable
+        );
     }
 
     #[test]
@@ -1726,13 +2024,15 @@ mod tests {
         );
         assert_eq!(past.kind, MachineKind::Asleep);
 
+        // The controller refuses on an unreadable expiry, so it cannot be
+        // treated as already passed.
         let invalid = decode_machine(
             &json!({"id":"m1","state":"suspended","cooldownUntil":"not a time"}),
             "m1",
             NOW,
             observed.clone(),
         );
-        assert_eq!(invalid.kind, MachineKind::Asleep);
+        assert_eq!(invalid.kind, MachineKind::Cooling);
 
         let reason_only = decode_machine(
             &json!({"id":"m1","state":"suspended","cooldownReason":"abuse_cpu"}),
@@ -1742,8 +2042,64 @@ mod tests {
         );
         assert_eq!(reason_only.kind, MachineKind::Cooling);
 
+        // A nonempty reason blocks even when the published expiry is past.
+        let reason_past = decode_machine(
+            &json!({
+                "id":"m1",
+                "state":"suspended",
+                "cooldownUntil":format_rfc3339(NOW - 1),
+                "cooldownReason":"abuse_cpu"
+            }),
+            "m1",
+            NOW,
+            observed.clone(),
+        );
+        assert_eq!(reason_past.kind, MachineKind::Cooling);
+
+        // Running overrides all cooldown metadata.
+        let running_reason = decode_machine(
+            &json!({
+                "id":"m1",
+                "state":"running",
+                "cooldownUntil":format_rfc3339(NOW - 1),
+                "cooldownReason":"abuse_cpu"
+            }),
+            "m1",
+            NOW,
+            observed.clone(),
+        );
+        assert_eq!(running_reason.kind, MachineKind::Running);
+
         let mismatch = decode_machine(&json!({"id":"m2","state":"running"}), "m1", NOW, observed);
         assert_eq!(mismatch.kind, MachineKind::Unknown);
+    }
+
+    #[test]
+    fn cooldown_expiry_is_displayed_only_while_it_is_in_the_future() {
+        let job = job(&["self-hosted", "linux"], "me/app");
+        let status = fresh_status(vec![profile("alpha", "me/app", &["linux"])], 1, 0);
+        let mut future = host("s1", MachineKind::Cooling, status.clone());
+        future.machine.cooldown_until = Some(format_rfc3339(NOW + 600));
+        future.machine.cooldown_reason = Some("abuse_cpu".into());
+        assert_eq!(
+            host_eligibility(&future, &job, NOW),
+            Eligibility::CoolingCapable {
+                until: Some(format_rfc3339(NOW + 600))
+            }
+        );
+        assert!(
+            describe_eligibility(&host_eligibility(&future, &job, NOW)).contains("cooling until")
+        );
+
+        let mut past = future.clone();
+        past.machine.cooldown_until = Some(format_rfc3339(NOW - 1));
+        assert_eq!(
+            host_eligibility(&past, &job, NOW),
+            Eligibility::CoolingCapable { until: None }
+        );
+        let text = describe_eligibility(&host_eligibility(&past, &job, NOW));
+        assert!(text.contains("cooling"), "{text}");
+        assert!(!text.contains("until"), "{text}");
     }
 
     #[test]
