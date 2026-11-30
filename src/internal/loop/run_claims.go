@@ -77,6 +77,18 @@ func selectRunCandidate(candidates []gh.Job, claims map[int64]bool) (gh.Job, boo
 	return gh.Job{}, false
 }
 
+// selectUntaggedCandidate returns the first eligible job that carries no run
+// tag. Untagged jobs are never reserved in runClaim, so they remain safe to
+// launch even when claim state is unavailable and tagged jobs must fail closed.
+func selectUntaggedCandidate(candidates []gh.Job) (gh.Job, bool) {
+	for _, job := range candidates {
+		if job.RunLabel() == "" {
+			return job, true
+		}
+	}
+	return gh.Job{}, false
+}
+
 // idleSkipCompatible reports whether this idle runner could have been handed
 // the job, so the 30-minute skip only covers its own scope.
 func idleSkipCompatible(selected, job gh.Job) bool {
@@ -91,19 +103,26 @@ func idleSkipCompatible(selected, job gh.Job) bool {
 // the job IDs still claimed. It is called inside the host-lock critical
 // section, so every read and write here is protected by that lock.
 //
-// Two records are stale and get deleted: an expired one, and one whose job is
-// absent from the complete queue of a scanned repository (never the label
-// filtered candidate set, which would drop valid claims of other loops). A
-// record for a repository this loop did not scan is left untouched, and repo
-// comparison is case-insensitive.
-func (s *Supervisor) pruneRunClaims(watch []string, queuedIDs map[int64]bool) (map[int64]bool, error) {
+// Three conditions authorize deletion:
+//   - The reservation has expired (expiry reached).
+//   - The reservation belongs to a scanned repository AND a complete scan that
+//     started AFTER the claim was reserved does not list the job. An incomplete
+//     or pre-claim scan never deletes, because it cannot prove absence.
+//   - The claim file is unreadable but older than runClaimTTL (best-effort
+//     cleanup of corrupt records).
+//
+// Records for repositories this loop did not scan are left untouched, and repo
+// comparison is case-insensitive. A directory error returns an error so the
+// caller can fail closed for tagged jobs while still trying an untagged
+// fallback, which needs no claim state at all.
+func (s *Supervisor) pruneRunClaims(watch []string, evidence []gh.RepoScanEvidence) (map[int64]bool, error) {
 	dir := s.runClaimsDir()
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		// Unknown claim state risks a duplicate runner: fail closed.
+		// Unknown claim state risks a duplicate tagged runner: fail closed.
 		return nil, err
 	}
 	now := s.now()
@@ -117,6 +136,7 @@ func (s *Supervisor) pruneRunClaims(watch []string, queuedIDs map[int64]bool) (m
 		path := filepath.Join(dir, entry.Name())
 		claim, claimErr := readRunClaim(path)
 		expiry := claim.ExpiresAt
+		reservedAt := claim.ExpiresAt.Add(-runClaimTTL)
 		if claimErr != nil {
 			if errors.Is(claimErr, os.ErrNotExist) {
 				continue
@@ -132,21 +152,55 @@ func (s *Supervisor) pruneRunClaims(watch []string, queuedIDs map[int64]bool) (m
 			continue
 		}
 		if expiry.IsZero() {
-			if info, statErr := entry.Info(); statErr == nil {
-				expiry = info.ModTime().Add(runClaimTTL)
+			info, statErr := entry.Info()
+			if statErr != nil {
+				// Without an expiry or a usable mtime there is no trustworthy
+				// reservation time; keep the claim rather than risk a duplicate.
+				active[jobID] = true
+				continue
 			}
+			expiry = info.ModTime().Add(runClaimTTL)
+			reservedAt = info.ModTime()
 		}
 		if !now.Before(expiry) {
 			_ = os.Remove(path)
 			continue
 		}
-		if claim.Repo != "" && repoScanned(claim.Repo, watch) && !queuedIDs[jobID] {
+		// Only a complete scan that began strictly after this claim was reserved
+		// may infer the job left the queue. A snapshot taken before the claim or
+		// an incomplete/truncated listing never authorizes deletion.
+		if ev, ok := authoritativeScan(claim.Repo, watch, evidence); ok &&
+			ev.Complete && !ev.ScanStart.IsZero() && !reservedAt.IsZero() && ev.ScanStart.After(reservedAt) &&
+			!ev.QueuedIDs[jobID] {
 			_ = os.Remove(path)
 			continue
 		}
 		active[jobID] = true
 	}
 	return active, nil
+}
+
+// authoritativeScan finds the scan evidence for a claim's repository. The
+// comparison is case-insensitive and scoped to the watched set so a claim for
+// an unscanned repo is never pruned on another repo's evidence.
+func authoritativeScan(repo string, watch []string, evidence []gh.RepoScanEvidence) (gh.RepoScanEvidence, bool) {
+	if repo == "" || !repoScanned(repo, watch) {
+		return gh.RepoScanEvidence{}, false
+	}
+	for _, ev := range evidence {
+		if strings.EqualFold(ev.Repo.Owner+"/"+ev.Repo.Name, repo) {
+			return ev, true
+		}
+	}
+	return gh.RepoScanEvidence{}, false
+}
+
+// removeRunClaim deletes one specific reservation. It is best-effort: a missing
+// file is fine, and other errors are logged but do not abort the cycle so an
+// ambiguous launch outcome keeps its protective record.
+func (s *Supervisor) removeRunClaim(jobID int64) {
+	dir := s.runClaimsDir()
+	_ = os.Remove(filepath.Join(dir, strconv.FormatInt(jobID, 10)+runClaimExt))
 }
 
 func readRunClaim(path string) (runClaim, error) {

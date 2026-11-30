@@ -83,6 +83,9 @@ type Client struct {
 	// readFile is the credential file reader; defaults to os.ReadFile and is
 	// overridable in tests to simulate permission errors without chmod.
 	readFile func(string) ([]byte, error)
+	// now records when a queue scan started. Tests override it to prove that
+	// cached snapshots keep their original start time.
+	now func() time.Time
 	// cache, when set, shares conditional GETs and queued-job snapshots with
 	// other processes on the host (see hostCache). Nil means direct requests.
 	cache *hostCache
@@ -128,6 +131,7 @@ func NewClient(baseURL, tokenEnv, tokenFile string, runner command.Runner, httpC
 		runner:    runner,
 		http:      httpClient,
 		readFile:  os.ReadFile,
+		now:       time.Now,
 	}
 }
 
@@ -157,7 +161,11 @@ func (c Client) ForProfile(defaults config.GitHubConfig, p config.GitHubProfile)
 		tokenEnv = defaults.TokenEnv
 	}
 	if p.TokenFile == "" && p.EnvFile == "" {
-		return NewGlobalClient(defaults.APIBaseURL, tokenEnv, defaults.EnvFile, c.runner, c.http)
+		global := NewGlobalClient(defaults.APIBaseURL, tokenEnv, defaults.EnvFile, c.runner, c.http)
+		if c.now != nil {
+			global.now = c.now
+		}
+		return global
 	}
 	tokenFile := p.TokenFile
 	if tokenFile == "" {
@@ -166,6 +174,9 @@ func (c Client) ForProfile(defaults config.GitHubConfig, p config.GitHubProfile)
 	profile := NewClient(defaults.APIBaseURL, tokenEnv, tokenFile, c.runner, c.http)
 	if c.readFile != nil {
 		profile.readFile = c.readFile
+	}
+	if c.now != nil {
+		profile.now = c.now
 	}
 	return profile
 }
@@ -232,6 +243,18 @@ func (c Client) DeleteOrgRunner(ctx context.Context, org string, id int64) error
 	return c.requestJSON(ctx, http.MethodDelete, fmt.Sprintf("/orgs/%s/actions/runners/%d", org, id), nil, nil)
 }
 
+// RepoScanEvidence is one repository's authoritative scan record exposed to
+// the loop for safe claim pruning. ScanStart is when the fetch began (not
+// when a cached copy was read); Complete is false when runs or jobs hit the
+// per_page ceiling or total_count indicates more pages. QueuedIDs lists every
+// queued job ID observed in this repository before label filtering.
+type RepoScanEvidence struct {
+	Repo      Repository
+	ScanStart time.Time
+	Complete  bool
+	QueuedIDs map[int64]bool
+}
+
 // QueuedJobs returns queued jobs across repos whose labels are a case
 // insensitive subset of the requested labels, optionally carrying one matching
 // run-<id> tag. A queued job can belong to a pending run, so scan pending as
@@ -240,15 +263,17 @@ func (c Client) DeleteOrgRunner(ctx context.Context, org string, id int64) error
 // per-repository scan is shared by every loop on the host for queueShareTTL;
 // each caller still applies its own labels.
 func (c Client) QueuedJobs(ctx context.Context, repos []Repository, labels []string) ([]Job, error) {
-	candidates, _, err := c.QueuedJobsWithSnapshot(ctx, repos, labels)
+	candidates, _, _, err := c.QueuedJobsWithSnapshot(ctx, repos, labels)
 	return candidates, err
 }
 
-// QueuedJobsWithSnapshot is QueuedJobs plus the IDs of every queued job seen in
-// the queried repositories before label filtering, for removing stale claim
-// records. The loop owns candidate ordering. On a scan error both outputs are
-// nil.
-func (c Client) QueuedJobsWithSnapshot(ctx context.Context, repos []Repository, labels []string) ([]Job, map[int64]bool, error) {
+// QueuedJobsWithSnapshot is QueuedJobs plus per-repository scan evidence and
+// the union of every queued job ID seen before label filtering, for removing
+// stale claim records safely. Evidence is scoped per repo (case-insensitive
+// comparison) and only complete scans that started after a claim's reservation
+// may authorize deletion. The loop owns candidate ordering. On a scan error
+// all outputs are nil.
+func (c Client) QueuedJobsWithSnapshot(ctx context.Context, repos []Repository, labels []string) ([]Job, map[int64]bool, []RepoScanEvidence, error) {
 	allowed := map[string]bool{"self-hosted": true}
 	for _, label := range labels {
 		allowed[strings.ToLower(label)] = true
@@ -258,33 +283,42 @@ func (c Client) QueuedJobsWithSnapshot(ctx context.Context, repos []Repository, 
 	if c.cache != nil {
 		var err error
 		if token, err = c.resolveToken(ctx); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	queuedIDs := map[int64]bool{}
+	var evidence []RepoScanEvidence
 	var out []Job
 	for _, repo := range repos {
 		var (
-			jobs []Job
+			scan queueScan
 			err  error
 		)
 		if c.cache != nil {
-			jobs, err = c.cache.sharedQueue(ctx, c.queueKey(token, repo), func() ([]Job, error) { return c.repoQueuedJobs(ctx, repo) })
+			scan, err = c.cache.sharedQueue(ctx, c.queueKey(token, repo), func() (queueScan, error) { return c.repoQueuedJobs(ctx, repo) })
 		} else {
-			jobs, err = c.repoQueuedJobs(ctx, repo)
+			scan, err = c.repoQueuedJobs(ctx, repo)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		for _, job := range jobs {
+		repoIDs := map[int64]bool{}
+		for _, job := range scan.Jobs {
 			queuedIDs[job.ID] = true
+			repoIDs[job.ID] = true
 			if jobAllowed(job, allowed) {
 				out = append(out, job)
 			}
 		}
+		evidence = append(evidence, RepoScanEvidence{
+			Repo:      repo,
+			ScanStart: scan.ScanStart,
+			Complete:  scan.Complete,
+			QueuedIDs: repoIDs,
+		})
 	}
-	return out, queuedIDs, nil
+	return out, queuedIDs, evidence, nil
 }
 
 func (c Client) queueKey(token string, repo Repository) string {
@@ -311,20 +345,85 @@ func (c Client) invalidateQueuedJobs(ctx context.Context, repo *Repository) {
 	c.cache.invalidateQueue(c.queueKey(token, *repo))
 }
 
+// queuePageSize is the per_page value used for the runs and jobs listings. A
+// response that reaches it is conservatively treated as truncated because
+// pagination is deliberately not followed.
+const queuePageSize = 100
+
+// runMetadata is the strongest run observation collected across the three
+// status filters. A run can move from queued to in_progress while the scan is
+// running; the later, stronger observation must win without re-requesting the
+// run's jobs.
+type runMetadata struct {
+	status    string
+	startedAt time.Time
+}
+
+// strongerRunMetadata keeps the stronger of two observations. Status strength
+// follows the priority order (in_progress, queued, pending); equal status only
+// fills a missing start time, so the first authoritative timestamp is kept.
+func strongerRunMetadata(current, next runMetadata) runMetadata {
+	if runStatusRank(next.status) > runStatusRank(current.status) {
+		return next
+	}
+	if runStatusRank(next.status) == runStatusRank(current.status) && current.startedAt.IsZero() && !next.startedAt.IsZero() {
+		return next
+	}
+	return current
+}
+
+// runStatusRank orders the run states the scan queries. Unknown states rank
+// below all known ones and therefore never displace a stronger observation.
+func runStatusRank(status string) int {
+	switch strings.ToLower(status) {
+	case "in_progress":
+		return 3
+	case "queued":
+		return 2
+	case "pending":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// pageTruncated reports whether a listing cannot be trusted as complete. A full
+// page may hide later pages, and total_count larger than the returned page
+// proves there are more.
+func pageTruncated(returned, total int) bool {
+	return returned >= queuePageSize || total > returned
+}
+
+// scanNow records the scan-start time. It stays injectable so a cached
+// snapshot's original start can be tested without a real clock.
+func (c Client) scanNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
 // repoQueuedJobs returns every queued job of one repository that carries at
 // least one label, once per job ID, without applying a runner label filter. Run
-// metadata comes from the runs list the scan already fetches.
-func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, error) {
+// metadata comes from the runs list the scan already fetches. The scan records
+// its start before the first request and marks itself incomplete whenever a
+// runs or jobs listing may be truncated, so claim pruning can never infer
+// absence from a partial or pre-claim snapshot.
+func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) (queueScan, error) {
+	scanStart := c.scanNow()
+	complete := true
 	var out []Job
 	seenRuns := map[int64]bool{}
 	seenJobs := map[int64]bool{}
+	runMeta := map[int64]runMetadata{}
 	for _, status := range []string{"queued", "in_progress", "pending"} {
 		runsQuery := url.Values{}
 		runsQuery.Set("status", status)
-		runsQuery.Set("per_page", "100")
+		runsQuery.Set("per_page", strconv.Itoa(queuePageSize))
 		runsPath := fmt.Sprintf("/repos/%s/%s/actions/runs?%s", repo.Owner, repo.Name, runsQuery.Encode())
 
 		var runsPayload struct {
+			TotalCount   int `json:"total_count"`
 			WorkflowRuns []struct {
 				ID           int64  `json:"id"`
 				Status       string `json:"status"`
@@ -333,10 +432,20 @@ func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, err
 			} `json:"workflow_runs"`
 		}
 		if err := c.requestJSON(ctx, http.MethodGet, runsPath, nil, &runsPayload); err != nil {
-			return nil, err
+			return queueScan{}, err
+		}
+		if pageTruncated(len(runsPayload.WorkflowRuns), runsPayload.TotalCount) {
+			complete = false
 		}
 
 		for _, run := range runsPayload.WorkflowRuns {
+			startedAt := parseRunTime(run.RunStartedAt)
+			if startedAt.IsZero() {
+				startedAt = parseRunTime(run.CreatedAt)
+			}
+			// Even a run already visited by an earlier filter contributes its
+			// stronger metadata; only the jobs request is skipped.
+			runMeta[run.ID] = strongerRunMetadata(runMeta[run.ID], runMetadata{status: run.Status, startedAt: startedAt})
 			if seenRuns[run.ID] {
 				continue
 			}
@@ -344,42 +453,48 @@ func (c Client) repoQueuedJobs(ctx context.Context, repo Repository) ([]Job, err
 
 			jobsQuery := url.Values{}
 			jobsQuery.Set("filter", "latest")
-			jobsQuery.Set("per_page", "100")
+			jobsQuery.Set("per_page", strconv.Itoa(queuePageSize))
 			jobsPath := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/jobs?%s", repo.Owner, repo.Name, run.ID, jobsQuery.Encode())
 
 			var jobsPayload struct {
-				Jobs []struct {
+				TotalCount int `json:"total_count"`
+				Jobs       []struct {
 					ID     int64    `json:"id"`
 					Status string   `json:"status"`
 					Labels []string `json:"labels"`
 				} `json:"jobs"`
 			}
 			if err := c.requestJSON(ctx, http.MethodGet, jobsPath, nil, &jobsPayload); err != nil {
-				return nil, err
+				return queueScan{}, err
+			}
+			if pageTruncated(len(jobsPayload.Jobs), jobsPayload.TotalCount) {
+				complete = false
 			}
 
-			startedAt := parseRunTime(run.RunStartedAt)
-			if startedAt.IsZero() {
-				startedAt = parseRunTime(run.CreatedAt)
-			}
 			for _, job := range jobsPayload.Jobs {
 				if job.Status != "queued" || len(job.Labels) == 0 || seenJobs[job.ID] {
 					continue
 				}
 				seenJobs[job.ID] = true
 				out = append(out, Job{
-					ID:           job.ID,
-					Status:       job.Status,
-					Labels:       job.Labels,
-					RunID:        run.ID,
-					RunStatus:    run.Status,
-					RunStartedAt: startedAt,
-					Repository:   repo,
+					ID:         job.ID,
+					Status:     job.Status,
+					Labels:     job.Labels,
+					RunID:      run.ID,
+					Repository: repo,
 				})
 			}
 		}
 	}
-	return out, nil
+	// Fill run metadata only after every filter ran, so a queued-then-active
+	// run carries its final state and start in one pass without extra requests.
+	for i := range out {
+		if meta, ok := runMeta[out[i].RunID]; ok {
+			out[i].RunStatus = meta.status
+			out[i].RunStartedAt = meta.startedAt
+		}
+	}
+	return queueScan{ScanStart: scanStart, Complete: complete, Jobs: out}, nil
 }
 
 // parseRunTime accepts an API timestamp and returns its zero value when the

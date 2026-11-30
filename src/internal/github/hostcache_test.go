@@ -351,6 +351,49 @@ func TestQueuedJobsSnapshotCarriesRunMetadata(t *testing.T) {
 	}
 }
 
+func TestQueuedJobsSnapshotPreservesScanStartAcrossCacheHit(t *testing.T) {
+	t.Setenv("TEST_SHARED_QUEUE_START", "fake-queue-token")
+	qs := &queueServer{}
+	srv := httptest.NewServer(http.HandlerFunc(qs.handler))
+	defer srv.Close()
+	dir := t.TempDir()
+	scanTime := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	now := scanTime
+	clock := func() time.Time { return now }
+
+	first := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_START", dir, srv.Client())
+	first.now = clock
+	first.cache.now = clock
+	repos := []Repository{{Owner: "me", Name: "app"}}
+	_, _, evidence, err := first.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "release"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].Complete {
+		t.Fatalf("first evidence=%+v", evidence)
+	}
+
+	// A claim is reserved after this scan but before the cached copy is read.
+	now = scanTime.Add(10 * time.Second)
+	claimReservedAt := scanTime.Add(5 * time.Second)
+	second := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_START", dir, srv.Client())
+	second.now = clock
+	second.cache.now = clock
+	_, _, evidence, err = second.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "ci"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) {
+		t.Fatalf("cached evidence lost its original scan start: %+v", evidence)
+	}
+	if !evidence[0].ScanStart.Before(claimReservedAt) {
+		t.Fatalf("cached scan start %v must predate the claim reservation %v", evidence[0].ScanStart, claimReservedAt)
+	}
+	if runs, jobs := qs.counts(); runs != 3 || jobs != 1 {
+		t.Fatalf("cached read must not rescan: runs=%d jobs=%d", runs, jobs)
+	}
+}
+
 func TestQueuedJobsV2SnapshotDoesNotReadV1(t *testing.T) {
 	t.Setenv("TEST_SHARED_QUEUE_V1V2", "fake-queue-token")
 	qs := &queueServer{}

@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -468,7 +469,7 @@ func TestCycleExpiredClaimIsPrunedAndReplaced(t *testing.T) {
 }
 
 func TestCycleClaimPruningScope(t *testing.T) {
-	start := time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC)
+	start := time.Now().UTC()
 	// prClaim is one pre-existing claim record: the file name is the job ID.
 	type prClaim struct {
 		jobID     int64
@@ -723,6 +724,353 @@ func TestCycleIdleSkipCoversOnlyCompatibleCandidates(t *testing.T) {
 				t.Fatalf("skip set=%v want=%v", s.skippedJobs, tc.wantSkip)
 			}
 		})
+	}
+}
+
+// prBrokenClaimsDir returns a path that os.ReadDir cannot read: the claim store
+// is broken, but the path itself exists so nothing can silently recreate it.
+func prBrokenClaimsDir(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "claims")
+	if err := os.WriteFile(path, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCycleBrokenClaimDirFailsClosedForTaggedAndFallsBackUntagged(t *testing.T) {
+	start := time.Date(2026, 10, 7, 0, 5, 0, 0, time.UTC)
+	broken := prBrokenClaimsDir(t)
+	for _, tc := range []struct {
+		name       string
+		jobs       []prJob
+		wantRuns   int32
+		wantPosts  int32
+		wantLabels string
+		wantErr    bool
+	}{
+		{
+			name: "tagged only fails closed",
+			jobs: []prJob{
+				{ID: 21, RunID: 7, RunStatus: "in_progress", Started: start, Labels: []string{"linux", "run-7"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "tagged then untagged fallback launches untagged",
+			jobs: []prJob{
+				{ID: 21, RunID: 7, RunStatus: "in_progress", Started: start, Labels: []string{"linux", "run-7"}},
+				{ID: 22, RunID: 8, RunStatus: "queued", Started: start, Labels: []string{"linux"}},
+			},
+			wantRuns:   1,
+			wantPosts:  1,
+			wantLabels: "linux",
+		},
+		{
+			name: "untagged only is best effort",
+			jobs: []prJob{
+				{ID: 22, RunID: 8, RunStatus: "queued", Started: start, Labels: []string{"linux"}},
+			},
+			wantRuns:   1,
+			wantPosts:  1,
+			wantLabels: "linux",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, deletes, runs atomic.Int32
+			srv := priorityServer(t, tc.jobs, &posts, &deletes)
+			defer srv.Close()
+			p := loopProfile(t)
+			settings, err := validateLoopProfile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var launched []string
+			var stderr strings.Builder
+			s := prSupervisor(t, srv.Server, broken, loopRunnerFunc(func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+				if args[2] == "run" {
+					launched = args
+				}
+				return prDocker(&runs).Run(ctx, "docker", args...)
+			}))
+			s.Now = func() time.Time { return start }
+			s.Stderr = &stderr
+			got, err := s.runCycle(context.Background(), p, settings)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("cycle=%+v err=%v wantErr=%t", got, err, tc.wantErr)
+			}
+			if runs.Load() != tc.wantRuns || posts.Load() != tc.wantPosts {
+				t.Fatalf("runs=%d want %d, posts=%d want %d", runs.Load(), tc.wantRuns, posts.Load(), tc.wantPosts)
+			}
+			if tc.wantLabels != "" {
+				prArgsContain(t, launched, "RUNNER_LABELS="+tc.wantLabels)
+				if strings.Contains(strings.Join(launched, " "), "run-") {
+					t.Fatalf("untagged fallback gained a run label: %v", launched)
+				}
+				if strings.Contains(stderr.String(), "run-target") {
+					t.Fatalf("untagged fallback logged a run target: %q", stderr.String())
+				}
+			}
+			if info, err := os.Stat(broken); err != nil || info.IsDir() {
+				t.Fatalf("broken claim path changed: %v %v", info, err)
+			}
+		})
+	}
+}
+
+func TestCycleRunFailureReleasesClaimOnlyWhenNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		inspect     [][]byte
+		inspectErrs []error
+		notFound    bool
+	}{
+		{
+			name:        "container not found releases the new claim",
+			inspect:     [][]byte{[]byte("No such object")},
+			inspectErrs: []error{errors.New("missing")},
+			notFound:    true,
+		},
+		{
+			name: "ambiguous inspect keeps the claim",
+			inspect: [][]byte{
+				[]byte("daemon down"),
+				containerInspectJSON("exited", "2026-10-07T00:00:00Z", "2026-10-07T00:00:01Z", 0),
+			},
+			inspectErrs: []error{errors.New("daemon down"), nil},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, deletes, runs atomic.Int32
+			srv := priorityServer(t, []prJob{
+				{ID: 21, RunID: 7, RunStatus: "in_progress", Started: time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC), Labels: []string{"linux", "run-7"}},
+			}, &posts, &deletes)
+			defer srv.Close()
+			p := loopProfile(t)
+			settings, err := validateLoopProfile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := prClaimsDir(t)
+			now := time.Date(2026, 10, 7, 0, 5, 0, 0, time.UTC)
+			d := &dockerScript{inspect: tc.inspect, inspectErrs: tc.inspectErrs, logs: [][]byte{[]byte("safe log")}}
+			first := prSupervisor(t, srv.Server, claims, loopRunnerFunc(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				switch args[2] {
+				case "ps":
+					return nil, nil
+				case "run":
+					runs.Add(1)
+					return nil, errors.New("run timeout")
+				default:
+					return d.Run(ctx, name, args...)
+				}
+			}))
+			first.Now = func() time.Time { return now }
+			if _, err := first.runCycle(context.Background(), p, settings); tc.notFound && err == nil {
+				t.Fatal("not-found launch must surface the run error")
+			}
+			if tc.notFound {
+				if files := claimFiles(t, claims); len(files) != 0 {
+					t.Fatalf("not-found launch kept a stale claim: %+v", files)
+				}
+				// A second loop may try before the TTL, with the same queue data.
+				second := prSupervisor(t, srv.Server, claims, loopRunnerFunc(func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+					return prDocker(&runs).Run(ctx, "docker", args...)
+				}))
+				second.Now = func() time.Time { return now.Add(time.Second) }
+				got, err := second.runCycle(context.Background(), p, settings)
+				if err != nil || got.state != state.LoopSleeping {
+					t.Fatalf("second cycle=%+v err=%v", got, err)
+				}
+				if runs.Load() != 2 {
+					t.Fatalf("second loop did not try: runs=%d", runs.Load())
+				}
+				return
+			}
+
+			// Ambiguous: the reservation survives both the failed launch and the
+			// next loop's pruning, so no duplicate runner is started.
+			if _, ok := claimFiles(t, claims)["21"]; !ok {
+				t.Fatal("ambiguous launch lost its claim")
+			}
+			second := prSupervisor(t, srv.Server, claims, loopRunnerFunc(func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+				return prDocker(&runs).Run(ctx, "docker", args...)
+			}))
+			second.Now = func() time.Time { return now.Add(time.Second) }
+			got, err := second.runCycle(context.Background(), p, settings)
+			if err != nil || got.state != state.LoopWaitingHost {
+				t.Fatalf("second cycle=%+v err=%v", got, err)
+			}
+			if runs.Load() != 1 {
+				t.Fatalf("ambiguous claim must block a second launch: runs=%d", runs.Load())
+			}
+			if _, ok := claimFiles(t, claims)["21"]; !ok {
+				t.Fatal("ambiguous claim was removed by the second loop")
+			}
+		})
+	}
+}
+
+func TestPruneRunClaimsScanEvidenceRules(t *testing.T) {
+	start := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	expiry := start.Add(runClaimTTL)
+	repo := gh.Repository{Owner: "me", Name: "app"}
+	watch := []string{"me/app"}
+	for _, tc := range []struct {
+		name       string
+		claimRepo  string
+		expiry     time.Time
+		evidence   []gh.RepoScanEvidence
+		wantKept   bool
+		wantActive bool
+	}{
+		{
+			name:      "complete post-claim scan prunes an absent job",
+			claimRepo: "me/app",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
+			}},
+		},
+		{
+			name:      "snapshot predating the claim is kept",
+			claimRepo: "me/app",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(-time.Second), Complete: true, QueuedIDs: map[int64]bool{},
+			}},
+			wantKept: true, wantActive: true,
+		},
+		{
+			name:      "snapshot at the reservation instant is kept",
+			claimRepo: "me/app",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start, Complete: true, QueuedIDs: map[int64]bool{},
+			}},
+			wantKept: true, wantActive: true,
+		},
+		{
+			name:      "incomplete scan never prunes before TTL",
+			claimRepo: "me/app",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(time.Second), Complete: false, QueuedIDs: map[int64]bool{},
+			}},
+			wantKept: true, wantActive: true,
+		},
+		{
+			name:      "queued job keeps its claim",
+			claimRepo: "me/app",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{98: true},
+			}},
+			wantKept: true, wantActive: true,
+		},
+		{
+			name:      "unscanned repository keeps its claim",
+			claimRepo: "other/repo",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
+			}},
+			wantKept: true, wantActive: true,
+		},
+		{
+			name:      "repo comparison is case insensitive",
+			claimRepo: "ME/APP",
+			expiry:    expiry,
+			evidence: []gh.RepoScanEvidence{{
+				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
+			}},
+		},
+		{
+			name:      "expired claim is pruned without evidence",
+			claimRepo: "me/app",
+			expiry:    start.Add(-time.Second),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeClaim(t, dir, 98, 3, "gha-x", tc.claimRepo, tc.expiry)
+			s := Supervisor{RunClaimsDir: dir, Now: func() time.Time { return start }}
+			active, err := s.pruneRunClaims(watch, tc.evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := claimFiles(t, dir)
+			_, exists := files["98"]
+			if exists != tc.wantKept {
+				t.Fatalf("claim exists=%t want %t: %+v", exists, tc.wantKept, files)
+			}
+			if active[98] != tc.wantActive {
+				t.Fatalf("active[98]=%t want %t", active[98], tc.wantActive)
+			}
+		})
+	}
+}
+
+func TestQueuedThenInProgressKeepsStrongerMetadataWithoutExtraJobs(t *testing.T) {
+	t.Setenv("TEST_QUEUED_ACTIVE_TOKEN", "queued-active-token")
+	var runsRequests, jobsRequests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/me/app/actions/runs":
+			runsRequests.Add(1)
+			switch r.URL.Query().Get("status") {
+			case "queued":
+				fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"id":100,"status":"queued","run_started_at":"2026-11-30T08:00:00Z"}]}`)
+			case "in_progress":
+				fmt.Fprint(w, `{"total_count":2,"workflow_runs":[`+
+					`{"id":100,"status":"in_progress","run_started_at":"2026-11-30T08:00:00Z"},`+
+					`{"id":200,"status":"in_progress","run_started_at":"2026-11-30T10:00:00Z"}]}`)
+			case "pending":
+				fmt.Fprint(w, `{"total_count":0,"workflow_runs":[]}`)
+			default:
+				t.Errorf("status: %s", r.URL.Query().Get("status"))
+			}
+		case r.URL.Path == "/repos/me/app/actions/runs/100/jobs":
+			jobsRequests.Add(1)
+			fmt.Fprint(w, `{"total_count":1,"jobs":[{"id":101,"status":"queued","labels":["linux"]}]}`)
+		case r.URL.Path == "/repos/me/app/actions/runs/200/jobs":
+			jobsRequests.Add(1)
+			fmt.Fprint(w, `{"total_count":1,"jobs":[{"id":201,"status":"queued","labels":["linux"]}]}`)
+		default:
+			t.Errorf("path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := gh.NewClient(srv.URL, "TEST_QUEUED_ACTIVE_TOKEN", "", nil, srv.Client())
+	got, _, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
+		[]gh.Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("jobs=%+v", got)
+	}
+	// Run 100 was queued during the first filter and in_progress during the
+	// second. It must keep the stronger in_progress metadata, so the older run
+	// still sorts ahead of the newer active run 200.
+	sortRunCandidates(got)
+	if got[0].ID != 101 || got[1].ID != 201 {
+		t.Fatalf("order=%d,%d want 101,201 (queued-then-active run must outrank newer active)", got[0].ID, got[1].ID)
+	}
+	if got[0].RunStatus != "in_progress" || got[1].RunStatus != "in_progress" {
+		t.Fatalf("run statuses=%q,%q", got[0].RunStatus, got[1].RunStatus)
+	}
+	if !got[0].RunStartedAt.Equal(time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)) ||
+		!got[1].RunStartedAt.Equal(time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("start times=%v,%v", got[0].RunStartedAt, got[1].RunStartedAt)
+	}
+	if runsRequests.Load() != 3 || jobsRequests.Load() != 2 {
+		t.Fatalf("requests runs=%d jobs=%d want 3,2 (no re-request of the overlapping run's jobs)",
+			runsRequests.Load(), jobsRequests.Load())
+	}
+	if len(evidence) != 1 || !evidence[0].Complete {
+		t.Fatalf("evidence=%+v", evidence)
 	}
 }
 

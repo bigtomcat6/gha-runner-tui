@@ -51,9 +51,25 @@ type conditionalEntry struct {
 	Body json.RawMessage `json:"body"`
 }
 
+// queueSnapshot is the per-repository shared scan. FetchedAt drives the cache
+// TTL; ScanStart is when the fetch itself began and Complete says whether the
+// runs and jobs listings were authoritative. Claim pruning compares ScanStart
+// with a claim's reservation time, so a cached snapshot taken before a claim
+// can never erase that claim. Old v1 payloads without these fields decode as
+// an incomplete scan at the zero time and therefore never authorize deletion.
 type queueSnapshot struct {
 	FetchedAt time.Time `json:"fetched_at"`
+	ScanStart time.Time `json:"scan_start,omitempty"`
+	Complete  bool      `json:"complete,omitempty"`
 	Jobs      []Job     `json:"jobs"`
+}
+
+// queueScan is one repository's fetched scan before it is cached. ScanStart is
+// recorded at the beginning of the fetch, never around a cache read.
+type queueScan struct {
+	ScanStart time.Time
+	Complete  bool
+	Jobs      []Job
 }
 
 func newHostCache(dir string) *hostCache {
@@ -178,8 +194,11 @@ func (h *hostCache) pruneConditional(dir string) {
 // sharedQueue returns a fresh snapshot for key, or calls fetch under an
 // exclusive per-key lock and stores its result. Concurrent loops for the same
 // repository wait for that one fetch instead of querying GitHub themselves.
-// When the lock or snapshot files cannot be used it simply calls fetch.
-func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([]Job, error)) ([]Job, error) {
+// When the lock or snapshot files cannot be used it simply calls fetch. The
+// returned queueScan carries the scan-start time and completeness so callers
+// can make safe pruning decisions; old v1 snapshots decode as incomplete at
+// the zero time and never authorize claim deletion.
+func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() (queueScan, error)) (queueScan, error) {
 	dir, err := h.subdir("queue")
 	if err != nil {
 		return fetch()
@@ -187,7 +206,7 @@ func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([
 	unlock, err := lockFile(ctx, filepath.Join(dir, key+".lock"))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return queueScan{}, ctxErr
 		}
 		return fetch()
 	}
@@ -199,19 +218,20 @@ func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() ([
 		if json.Unmarshal(data, &snap) == nil {
 			age := h.now().Sub(snap.FetchedAt)
 			if age >= 0 && age < h.ttl {
-				return snap.Jobs, nil
+				return queueScan{ScanStart: snap.ScanStart, Complete: snap.Complete, Jobs: snap.Jobs}, nil
 			}
 		}
 	}
 
-	jobs, err := fetch()
+	scan, err := fetch()
 	if err != nil {
-		return nil, err
+		return queueScan{}, err
 	}
-	if data, err := json.Marshal(queueSnapshot{FetchedAt: h.now(), Jobs: jobs}); err == nil {
+	now := h.now()
+	if data, err := json.Marshal(queueSnapshot{FetchedAt: now, ScanStart: scan.ScanStart, Complete: scan.Complete, Jobs: scan.Jobs}); err == nil {
 		_ = writeFileAtomic(dir, key+".json", data)
 	}
-	return jobs, nil
+	return scan, nil
 }
 
 func (h *hostCache) invalidateQueue(key string) {

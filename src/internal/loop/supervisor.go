@@ -206,7 +206,7 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		repos = append(repos, gh.Repository{Owner: owner, Name: repo})
 	}
 	queryCtx, cancelQuery := context.WithTimeout(ctx, waitSubcallTimeout)
-	jobs, queuedIDs, err := s.GitHub.QueuedJobsWithSnapshot(queryCtx, repos, p.Runner.Labels)
+	jobs, _, scanEvidence, err := s.GitHub.QueuedJobsWithSnapshot(queryCtx, repos, p.Runner.Labels)
 	cancelQuery()
 	if err != nil {
 		s.delayedJobs = nil
@@ -288,19 +288,29 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	// Host-locked claim section: reservations are the only host-wide record of
 	// which jobs already have a runner starting here. Read and prune them under
 	// the same lock that protects a launch, then pick the first free candidate.
-	// An unreadable claim directory is conservative: no token is requested and
-	// nothing starts, because a duplicate runner costs more than a skipped poll.
-	claims, err := s.pruneRunClaims(settings.watch, queuedIDs)
-	if err != nil {
-		return result, err
+	// An unreadable claim directory blocks tagged launches (fail closed) but
+	// still allows the first eligible untagged job, which needs no claim at all,
+	// so ordinary jobs keep running when the claim store is broken.
+	claims, pruneErr := s.pruneRunClaims(settings.watch, scanEvidence)
+	var (
+		selected gh.Job
+		ok       bool
+	)
+	if pruneErr != nil {
+		selected, ok = selectUntaggedCandidate(candidates)
+		if !ok {
+			return result, pruneErr
+		}
+	} else {
+		selected, ok = selectRunCandidate(candidates, claims)
+		if !ok {
+			// Another loop on this host is already starting every candidate of
+			// this round; a surplus idle runner would only duplicate that work.
+			result.state = state.LoopWaitingHost
+			return result, nil
+		}
 	}
-	selected, ok := selectRunCandidate(candidates, claims)
-	if !ok {
-		// Another loop on this host is already starting every candidate of this
-		// round; a surplus idle runner would only duplicate that work.
-		result.state = state.LoopWaitingHost
-		return result, nil
-	}
+	runLabel := selected.RunLabel()
 	result.state = state.LoopRegistering
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
@@ -331,7 +341,6 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	if err := s.writeCycle(p, result, nil); err != nil {
 		return result, err
 	}
-	runLabel := selected.RunLabel()
 	spec := dockerpkg.RunSpec{
 		Name: result.containerName, Image: p.Docker.Image, CPUs: p.Docker.CPUs, Memory: p.Docker.Memory,
 		Volumes: p.Docker.Volumes, Env: runnerEnvForRun(p, result.runnerName, registrationToken, runLabel),
@@ -369,6 +378,13 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		// under this lock and Task 4 retries inspect; only NotFound releases it.
 		details, inspectErr := s.inspectContainer(ctx, c.Name, ctx.Err() != nil)
 		if errors.Is(inspectErr, dockerpkg.ErrContainerNotFound) {
+			// The launch definitively created no container, so this exact
+			// reservation is stale and must not block another loop for the full
+			// TTL. Remove it while the host lock is still held. An ambiguous
+			// inspect outcome keeps the claim: the container may exist.
+			if runLabel != "" {
+				s.removeRunClaim(selected.ID)
+			}
 			// Cancellation skips Run's cycle publication, and empty stop adoption
 			// writes nothing. Persist this actual attempt before the early return.
 			if writeErr := s.writeStartAttempt(p, result); writeErr != nil {
