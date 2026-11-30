@@ -497,18 +497,20 @@ func TestCycleClaimPruningScope(t *testing.T) {
 			wantRuns: 1,
 		},
 		{
-			name: "unscanned repo claim survives",
+			name: "positive evidence from another repo keeps claim",
 			jobs: []prJob{
 				{ID: 21, RunID: 7, RunStatus: "queued", Started: start, Labels: []string{"linux", "run-7"}},
+				{ID: 98, RunID: 4, RunStatus: "in_progress", Started: start, JobStatus: "completed"},
 			},
 			claims:   []prClaim{{jobID: 98, runID: 4, container: "gha-x", repo: "Other/Elsewhere"}},
 			wantKept: []string{"98"},
 			wantRuns: 1,
 		},
 		{
-			name: "job left the queue is pruned",
+			name: "explicit in-progress job is pruned",
 			jobs: []prJob{
 				{ID: 21, RunID: 7, RunStatus: "queued", Started: start, Labels: []string{"linux", "run-7"}},
+				{ID: 98, RunID: 3, RunStatus: "in_progress", Started: start, JobStatus: "in_progress"},
 			},
 			claims:   []prClaim{{jobID: 98, runID: 3, container: "gha-x", repo: "me/app"}},
 			wantGone: []string{"98"},
@@ -518,9 +520,20 @@ func TestCycleClaimPruningScope(t *testing.T) {
 			name: "scanned repo compare is case insensitive",
 			jobs: []prJob{
 				{ID: 21, RunID: 7, RunStatus: "queued", Started: start, Labels: []string{"linux", "run-7"}},
+				{ID: 98, RunID: 3, RunStatus: "in_progress", Started: start, JobStatus: "completed"},
 			},
 			claims:   []prClaim{{jobID: 98, runID: 3, container: "gha-x", repo: "ME/APP"}},
 			wantGone: []string{"98"},
+			wantRuns: 1,
+		},
+		{
+			name: "job absent from its own run keeps claim",
+			jobs: []prJob{
+				{ID: 21, RunID: 3, RunStatus: "in_progress", Started: start, Labels: []string{"linux", "run-3"}},
+				{ID: 97, RunID: 3, RunStatus: "in_progress", Started: start, JobStatus: "completed"},
+			},
+			claims:   []prClaim{{jobID: 98, runID: 3, container: "gha-x", repo: "me/app"}},
+			wantKept: []string{"98"},
 			wantRuns: 1,
 		},
 	} {
@@ -568,6 +581,57 @@ func TestCycleClaimPruningScope(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCycleClaimSurvivesRunMovingFromPendingToQueued(t *testing.T) {
+	var moved atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/me/app/actions/runs":
+			var runs string
+			switch r.URL.Query().Get("status") {
+			case "queued":
+				if moved.Load() {
+					runs = `{"id":3,"status":"queued"}`
+				}
+				// Run 3 was pending when the queued page was read. It moves to
+				// queued before the pending page, so neither page lists it.
+				moved.Store(true)
+			case "in_progress":
+				runs = `{"id":7,"status":"in_progress"}`
+			case "pending":
+				if !moved.Load() {
+					runs = `{"id":3,"status":"pending"}`
+				}
+			default:
+				t.Errorf("unexpected runs query: %s", r.URL)
+			}
+			fmt.Fprintf(w, `{"workflow_runs":[%s]}`, runs)
+		case "/repos/me/app/actions/runs/7/jobs":
+			fmt.Fprint(w, `{"jobs":[{"id":21,"status":"queued","labels":["linux","run-7"]}]}`)
+		case "/repos/me/app/actions/runners/registration-token":
+			fmt.Fprint(w, `{"token":"fake-registration-token"}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	p := loopProfile(t)
+	settings, err := validateLoopProfile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := prClaimsDir(t)
+	writeClaim(t, claims, 98, 3, "gha-p-keep", "me/app", time.Now().Add(runClaimTTL-time.Second))
+	var launches atomic.Int32
+	s := prSupervisor(t, srv, claims, prDocker(&launches))
+	if _, err := s.runCycle(context.Background(), p, settings); err != nil || launches.Load() != 1 {
+		t.Fatalf("cycle err=%v launches=%d want 1", err, launches.Load())
+	}
+	if _, ok := claimFiles(t, claims)["98"]; !ok {
+		t.Fatal("claim was pruned even though the job's run was missed during a status transition")
 	}
 }
 
@@ -911,91 +975,30 @@ func TestCycleRunFailureReleasesClaimOnlyWhenNotFound(t *testing.T) {
 	}
 }
 
-func TestPruneRunClaimsScanEvidenceRules(t *testing.T) {
+func TestPruneRunClaimsRequiresFreshEvidenceForSameRun(t *testing.T) {
 	start := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	expiry := start.Add(runClaimTTL)
-	repo := gh.Repository{Owner: "me", Name: "app"}
-	watch := []string{"me/app"}
+	now := start.Add(5 * time.Second)
 	for _, tc := range []struct {
-		name       string
-		claimRepo  string
-		expiry     time.Time
-		evidence   []gh.RepoScanEvidence
-		wantKept   bool
-		wantActive bool
+		name      string
+		scanStart time.Time
+		runID     int64
+		wantKept  bool
 	}{
-		{
-			name:      "complete post-claim scan prunes an absent job",
-			claimRepo: "me/app",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
-			}},
-		},
-		{
-			name:      "snapshot predating the claim is kept",
-			claimRepo: "me/app",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(-time.Second), Complete: true, QueuedIDs: map[int64]bool{},
-			}},
-			wantKept: true, wantActive: true,
-		},
-		{
-			name:      "snapshot at the reservation instant is kept",
-			claimRepo: "me/app",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start, Complete: true, QueuedIDs: map[int64]bool{},
-			}},
-			wantKept: true, wantActive: true,
-		},
-		{
-			name:      "incomplete scan never prunes before TTL",
-			claimRepo: "me/app",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(time.Second), Complete: false, QueuedIDs: map[int64]bool{},
-			}},
-			wantKept: true, wantActive: true,
-		},
-		{
-			name:      "queued job keeps its claim",
-			claimRepo: "me/app",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{98: true},
-			}},
-			wantKept: true, wantActive: true,
-		},
-		{
-			name:      "unscanned repository keeps its claim",
-			claimRepo: "other/repo",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
-			}},
-			wantKept: true, wantActive: true,
-		},
-		{
-			name:      "repo comparison is case insensitive",
-			claimRepo: "ME/APP",
-			expiry:    expiry,
-			evidence: []gh.RepoScanEvidence{{
-				Repo: repo, ScanStart: start.Add(time.Second), Complete: true, QueuedIDs: map[int64]bool{},
-			}},
-		},
-		{
-			name:      "expired claim is pruned without evidence",
-			claimRepo: "me/app",
-			expiry:    start.Add(-time.Second),
-		},
+		{name: "post-claim snapshot", scanStart: start.Add(time.Second), runID: 3},
+		{name: "snapshot predates reservation", scanStart: start.Add(-time.Second), runID: 3, wantKept: true},
+		{name: "snapshot at reservation instant", scanStart: start, runID: 3, wantKept: true},
+		{name: "snapshot without timestamp", runID: 3, wantKept: true},
+		{name: "different run", scanStart: start.Add(time.Second), runID: 4, wantKept: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeClaim(t, dir, 98, 3, "gha-x", tc.claimRepo, tc.expiry)
-			s := Supervisor{RunClaimsDir: dir, Now: func() time.Time { return start }}
-			active, err := s.pruneRunClaims(watch, tc.evidence)
+			writeClaim(t, dir, 98, 3, "gha-x", "me/app", start.Add(runClaimTTL))
+			s := Supervisor{RunClaimsDir: dir, Now: func() time.Time { return now }}
+			active, err := s.pruneRunClaims([]gh.RepoScanEvidence{{
+				Repo:               gh.Repository{Owner: "me", Name: "app"},
+				ScanStart:          tc.scanStart,
+				NonQueuedJobsByRun: map[int64]map[int64]bool{tc.runID: {98: true}},
+			}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1004,8 +1007,8 @@ func TestPruneRunClaimsScanEvidenceRules(t *testing.T) {
 			if exists != tc.wantKept {
 				t.Fatalf("claim exists=%t want %t: %+v", exists, tc.wantKept, files)
 			}
-			if active[98] != tc.wantActive {
-				t.Fatalf("active[98]=%t want %t", active[98], tc.wantActive)
+			if active[98] != tc.wantKept {
+				t.Fatalf("active[98]=%t want %t", active[98], tc.wantKept)
 			}
 		})
 	}
@@ -1043,7 +1046,7 @@ func TestQueuedThenInProgressKeepsStrongerMetadataWithoutExtraJobs(t *testing.T)
 	}))
 	defer srv.Close()
 	c := gh.NewClient(srv.URL, "TEST_QUEUED_ACTIVE_TOKEN", "", nil, srv.Client())
-	got, _, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
+	got, err := c.QueuedJobs(context.Background(),
 		[]gh.Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
 	if err != nil {
 		t.Fatal(err)
@@ -1068,9 +1071,6 @@ func TestQueuedThenInProgressKeepsStrongerMetadataWithoutExtraJobs(t *testing.T)
 	if runsRequests.Load() != 3 || jobsRequests.Load() != 2 {
 		t.Fatalf("requests runs=%d jobs=%d want 3,2 (no re-request of the overlapping run's jobs)",
 			runsRequests.Load(), jobsRequests.Load())
-	}
-	if len(evidence) != 1 || !evidence[0].Complete {
-		t.Fatalf("evidence=%+v", evidence)
 	}
 }
 

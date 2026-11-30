@@ -351,7 +351,7 @@ func TestQueuedJobsSnapshotCarriesRunMetadata(t *testing.T) {
 	}
 }
 
-func TestQueuedJobsSnapshotPreservesScanStartAcrossCacheHit(t *testing.T) {
+func TestQueuedJobsSnapshotPreservesClaimEvidenceAcrossCacheHit(t *testing.T) {
 	t.Setenv("TEST_SHARED_QUEUE_START", "fake-queue-token")
 	qs := &queueServer{}
 	srv := httptest.NewServer(http.HandlerFunc(qs.handler))
@@ -365,11 +365,11 @@ func TestQueuedJobsSnapshotPreservesScanStartAcrossCacheHit(t *testing.T) {
 	first.now = clock
 	first.cache.now = clock
 	repos := []Repository{{Owner: "me", Name: "app"}}
-	_, _, evidence, err := first.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "release"})
+	_, evidence, err := first.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "release"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].Complete {
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].NonQueuedJobsByRun[9][3] {
 		t.Fatalf("first evidence=%+v", evidence)
 	}
 
@@ -379,12 +379,12 @@ func TestQueuedJobsSnapshotPreservesScanStartAcrossCacheHit(t *testing.T) {
 	second := newCachedClient(t, srv.URL, "TEST_SHARED_QUEUE_START", dir, srv.Client())
 	second.now = clock
 	second.cache.now = clock
-	_, _, evidence, err = second.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "ci"})
+	_, evidence, err = second.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux", "ci"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) {
-		t.Fatalf("cached evidence lost its original scan start: %+v", evidence)
+	if len(evidence) != 1 || !evidence[0].ScanStart.Equal(scanTime) || !evidence[0].NonQueuedJobsByRun[9][3] {
+		t.Fatalf("cached evidence lost its original observation: %+v", evidence)
 	}
 	if !evidence[0].ScanStart.Before(claimReservedAt) {
 		t.Fatalf("cached scan start %v must predate the claim reservation %v", evidence[0].ScanStart, claimReservedAt)
@@ -419,7 +419,7 @@ func TestQueuedJobsV2SnapshotDoesNotReadV1(t *testing.T) {
 	if v1Key == v2Key {
 		t.Fatal("v1 and v2 snapshot keys must differ")
 	}
-	v1 := queueSnapshot{FetchedAt: now, Jobs: []Job{{ID: 9, Status: "queued", Labels: []string{"self-hosted", "linux", "ci"}}}}
+	v1 := queueSnapshot{FetchedAt: now, queueScan: queueScan{Jobs: []Job{{ID: 9, Status: "queued", Labels: []string{"self-hosted", "linux", "ci"}}}}}
 	data, err := json.Marshal(v1)
 	if err != nil {
 		t.Fatal(err)

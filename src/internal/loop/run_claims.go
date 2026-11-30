@@ -30,8 +30,7 @@ const (
 type runClaim struct {
 	RunID     int64  `json:"run_id"`
 	Container string `json:"container"`
-	// Repo is the scanned repository identity, so another loop can tell whether
-	// this record belongs to a repository it actually scanned.
+	// Repo ties the record to job evidence from the same repository.
 	Repo      string    `json:"repo"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
@@ -105,17 +104,14 @@ func idleSkipCompatible(selected, job gh.Job) bool {
 //
 // Three conditions authorize deletion:
 //   - The reservation has expired (expiry reached).
-//   - The reservation belongs to a scanned repository AND a complete scan that
-//     started AFTER the claim was reserved does not list the job. An incomplete
-//     or pre-claim scan never deletes, because it cannot prove absence.
+//   - The same job in the same repository and run was explicitly observed as
+//     in_progress or completed in a scan started after the reservation.
 //   - The claim file is unreadable but older than runClaimTTL (best-effort
 //     cleanup of corrupt records).
 //
-// Records for repositories this loop did not scan are left untouched, and repo
-// comparison is case-insensitive. A directory error returns an error so the
-// caller can fail closed for tagged jobs while still trying an untagged
-// fallback, which needs no claim state at all.
-func (s *Supervisor) pruneRunClaims(watch []string, evidence []gh.RepoScanEvidence) (map[int64]bool, error) {
+// Repo comparison is case-insensitive. A directory error lets the caller fail
+// closed for tagged jobs while still trying an untagged fallback.
+func (s *Supervisor) pruneRunClaims(evidence []gh.RepoScanEvidence) (map[int64]bool, error) {
 	dir := s.runClaimsDir()
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -166,12 +162,7 @@ func (s *Supervisor) pruneRunClaims(watch []string, evidence []gh.RepoScanEviden
 			_ = os.Remove(path)
 			continue
 		}
-		// Only a complete scan that began strictly after this claim was reserved
-		// may infer the job left the queue. A snapshot taken before the claim or
-		// an incomplete/truncated listing never authorizes deletion.
-		if ev, ok := authoritativeScan(claim.Repo, watch, evidence); ok &&
-			ev.Complete && !ev.ScanStart.IsZero() && !reservedAt.IsZero() && ev.ScanStart.After(reservedAt) &&
-			!ev.QueuedIDs[jobID] {
+		if nonQueuedConfirmed(claim, jobID, reservedAt, evidence) {
 			_ = os.Remove(path)
 			continue
 		}
@@ -180,19 +171,17 @@ func (s *Supervisor) pruneRunClaims(watch []string, evidence []gh.RepoScanEviden
 	return active, nil
 }
 
-// authoritativeScan finds the scan evidence for a claim's repository. The
-// comparison is case-insensitive and scoped to the watched set so a claim for
-// an unscanned repo is never pruned on another repo's evidence.
-func authoritativeScan(repo string, watch []string, evidence []gh.RepoScanEvidence) (gh.RepoScanEvidence, bool) {
-	if repo == "" || !repoScanned(repo, watch) {
-		return gh.RepoScanEvidence{}, false
+func nonQueuedConfirmed(claim runClaim, jobID int64, reservedAt time.Time, evidence []gh.RepoScanEvidence) bool {
+	if claim.Repo == "" || claim.RunID <= 0 || reservedAt.IsZero() {
+		return false
 	}
 	for _, ev := range evidence {
-		if strings.EqualFold(ev.Repo.Owner+"/"+ev.Repo.Name, repo) {
-			return ev, true
+		if strings.EqualFold(ev.Repo.Owner+"/"+ev.Repo.Name, claim.Repo) &&
+			!ev.ScanStart.IsZero() && ev.ScanStart.After(reservedAt) && ev.NonQueuedJobsByRun[claim.RunID][jobID] {
+			return true
 		}
 	}
-	return gh.RepoScanEvidence{}, false
+	return false
 }
 
 // removeRunClaim deletes one specific reservation. It is best-effort: a missing
@@ -261,7 +250,7 @@ func (s *Supervisor) reserveRunClaim(job gh.Job, container string, p config.Prof
 
 // runClaimRepo resolves the repository identity stored with a reservation. The
 // queue scan supplies it; the profile or sole watch entry is the fallback, and
-// an empty value only disables queue-absence pruning for this record.
+// an empty value leaves this claim to expire by TTL.
 func runClaimRepo(job gh.Job, p config.Profile, watch []string) string {
 	if job.Repository.Owner != "" && job.Repository.Name != "" {
 		return job.Repository.Owner + "/" + job.Repository.Name
@@ -273,17 +262,6 @@ func runClaimRepo(job gh.Job, p config.Profile, watch []string) string {
 		return watch[0]
 	}
 	return ""
-}
-
-// repoScanned compares repository identities case-insensitively.
-func repoScanned(repo string, watch []string) bool {
-	repo = strings.TrimSpace(repo)
-	for _, slug := range watch {
-		if strings.EqualFold(strings.TrimSpace(slug), repo) {
-			return true
-		}
-	}
-	return false
 }
 
 func runClaimJobID(name string) (int64, bool) {

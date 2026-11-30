@@ -2,7 +2,6 @@ package github
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1102,16 +1101,12 @@ func TestQueuedJobsCarriesRunMetadataWithFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "TEST_RUN_META_TOKEN", "", nil, srv.Client())
-	got, queued, evidence, err := c.QueuedJobsWithSnapshot(context.Background(), []Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
+	got, err := c.QueuedJobs(context.Background(), []Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 4 {
 		t.Fatalf("jobs=%v", got)
-	}
-	if len(evidence) != 1 || evidence[0].Repo != (Repository{Owner: "me", Name: "app"}) ||
-		!evidence[0].Complete || evidence[0].ScanStart.IsZero() || len(evidence[0].QueuedIDs) != 4 {
-		t.Fatalf("evidence=%+v", evidence)
 	}
 	want := map[int64]struct {
 		status string
@@ -1142,20 +1137,12 @@ func TestQueuedJobsCarriesRunMetadataWithFallback(t *testing.T) {
 	if len(want) != 0 {
 		t.Fatalf("missing jobs: %v", want)
 	}
-	for id := int64(101); id <= 401; id += 100 {
-		if !queued[id] {
-			t.Fatalf("queuedIDs missing %d: %v", id, queued)
-		}
-	}
-	if len(queued) != 4 {
-		t.Fatalf("queuedIDs=%v", queued)
-	}
 	if requests.Load() != 7 {
 		t.Fatalf("requests=%d want 7 (3 run scans + 4 job scans, no new API calls)", requests.Load())
 	}
 }
 
-func TestQueuedJobsWithSnapshotRawIDsSpanReposBeforeFiltering(t *testing.T) {
+func TestQueuedJobsWithSnapshotReportsOnlyExplicitNonQueuedJobs(t *testing.T) {
 	t.Setenv("TEST_RAW_IDS_TOKEN", "raw-ids-token")
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1164,17 +1151,20 @@ func TestQueuedJobsWithSnapshotRawIDsSpanReposBeforeFiltering(t *testing.T) {
 		case "/repos/me/app/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":10,"status":"queued"}]}`)
 		case "/repos/me/app/actions/runs/10/jobs":
-			fmt.Fprint(w, `{"jobs":[
+			fmt.Fprint(w, `{"total_count":200,"jobs":[
 				{"id":1,"status":"queued","labels":["self-hosted","linux","run-10"]},
 				{"id":2,"status":"queued","labels":["self-hosted","windows"]},
 				{"id":3,"status":"queued","labels":[]},
-				{"id":4,"status":"in_progress","labels":["self-hosted","linux"]}]}`)
+				{"id":4,"status":"in_progress","labels":["self-hosted","windows"]},
+				{"id":5,"status":"pending"},
+				{"id":6}]}`)
 		case "/repos/me/tool/actions/runs":
 			fmt.Fprint(w, `{"workflow_runs":[{"id":20,"status":"queued"}]}`)
 		case "/repos/me/tool/actions/runs/20/jobs":
 			fmt.Fprint(w, `{"jobs":[
 				{"id":11,"status":"queued","labels":["self-hosted","linux"]},
-				{"id":12,"status":"queued","labels":["self-hosted","linux","run-99"]}]}`)
+				{"id":12,"status":"queued","labels":["self-hosted","linux","run-99"]},
+				{"id":13,"status":"completed","labels":[]}]}`)
 		default:
 			t.Errorf("path: %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -1183,7 +1173,7 @@ func TestQueuedJobsWithSnapshotRawIDsSpanReposBeforeFiltering(t *testing.T) {
 	defer srv.Close()
 	c := NewClient(srv.URL, "TEST_RAW_IDS_TOKEN", "", nil, srv.Client())
 	repos := []Repository{{Owner: "me", Name: "app"}, {Owner: "me", Name: "tool"}}
-	got, queued, evidence, err := c.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux"})
+	got, evidence, err := c.QueuedJobsWithSnapshot(context.Background(), repos, []string{"linux"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1191,22 +1181,14 @@ func TestQueuedJobsWithSnapshotRawIDsSpanReposBeforeFiltering(t *testing.T) {
 		t.Fatalf("candidates=%+v", got)
 	}
 	if len(evidence) != 2 ||
-		evidence[0].Repo != (Repository{Owner: "me", Name: "app"}) || len(evidence[0].QueuedIDs) != 2 ||
-		evidence[1].Repo != (Repository{Owner: "me", Name: "tool"}) || len(evidence[1].QueuedIDs) != 2 ||
-		!evidence[0].Complete || !evidence[1].Complete {
+		evidence[0].Repo != repos[0] || evidence[0].ScanStart.IsZero() || len(evidence[0].NonQueuedJobsByRun) != 1 ||
+		len(evidence[0].NonQueuedJobsByRun[10]) != 1 || !evidence[0].NonQueuedJobsByRun[10][4] ||
+		evidence[1].Repo != repos[1] || evidence[1].ScanStart.IsZero() || len(evidence[1].NonQueuedJobsByRun) != 1 ||
+		len(evidence[1].NonQueuedJobsByRun[20]) != 1 || !evidence[1].NonQueuedJobsByRun[20][13] {
 		t.Fatalf("evidence=%+v", evidence)
 	}
 	if got[0].RunID != 10 || got[1].RunID != 20 {
 		t.Fatalf("run ids=%d,%d", got[0].RunID, got[1].RunID)
-	}
-	wantIDs := map[int64]bool{1: true, 2: true, 11: true, 12: true}
-	if len(queued) != len(wantIDs) {
-		t.Fatalf("queuedIDs=%v", queued)
-	}
-	for id, want := range wantIDs {
-		if queued[id] != want {
-			t.Fatalf("queuedIDs=%v want %v", queued, wantIDs)
-		}
 	}
 	if requests.Load() != 8 {
 		t.Fatalf("requests=%d want 8 (each repo: runs x3 + jobs x1)", requests.Load())
@@ -1215,97 +1197,6 @@ func TestQueuedJobsWithSnapshotRawIDsSpanReposBeforeFiltering(t *testing.T) {
 	viaWrapper, err := c.QueuedJobs(context.Background(), repos, []string{"linux"})
 	if err != nil || len(viaWrapper) != 2 {
 		t.Fatalf("wrapper jobs=%v err=%v", viaWrapper, err)
-	}
-}
-
-func TestQueuedJobsWithSnapshotMarksTruncatedListingsIncomplete(t *testing.T) {
-	t.Setenv("TEST_SCAN_EVIDENCE_TOKEN", "scan-evidence-token")
-	for _, tc := range []struct {
-		name       string
-		runs, jobs int
-		totalRuns  int
-		totalJobs  int
-		complete   bool
-	}{
-		{name: "complete scan", runs: 1, jobs: 1, totalRuns: 1, totalJobs: 1, complete: true},
-		{name: "runs reaches per_page", runs: 100, jobs: 0, totalRuns: 100, complete: false},
-		{name: "jobs reaches per_page", runs: 1, jobs: 100, totalRuns: 1, totalJobs: 100, complete: false},
-		{name: "runs total_count indicates more", runs: 1, jobs: 1, totalRuns: 2, totalJobs: 1, complete: false},
-		{name: "jobs total_count indicates more", runs: 1, jobs: 1, totalRuns: 1, totalJobs: 2, complete: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				type rawRun struct {
-					ID     int64  `json:"id"`
-					Status string `json:"status"`
-				}
-				type rawJob struct {
-					ID     int64    `json:"id"`
-					Status string   `json:"status"`
-					Labels []string `json:"labels"`
-				}
-				switch {
-				case r.URL.Path == "/repos/me/app/actions/runs":
-					runs := make([]rawRun, tc.runs)
-					for i := range runs {
-						runs[i] = rawRun{ID: int64(i + 1), Status: "queued"}
-					}
-					_ = json.NewEncoder(w).Encode(struct {
-						TotalCount   int      `json:"total_count"`
-						WorkflowRuns []rawRun `json:"workflow_runs"`
-					}{TotalCount: tc.totalRuns, WorkflowRuns: runs})
-				case strings.HasPrefix(r.URL.Path, "/repos/me/app/actions/runs/") && strings.HasSuffix(r.URL.Path, "/jobs"):
-					jobs := make([]rawJob, tc.jobs)
-					for i := range jobs {
-						jobs[i] = rawJob{ID: int64(1000 + i), Status: "queued", Labels: []string{"linux"}}
-					}
-					_ = json.NewEncoder(w).Encode(struct {
-						TotalCount int      `json:"total_count"`
-						Jobs       []rawJob `json:"jobs"`
-					}{TotalCount: tc.totalJobs, Jobs: jobs})
-				default:
-					t.Errorf("path: %s", r.URL.Path)
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-			c := NewClient(srv.URL, "TEST_SCAN_EVIDENCE_TOKEN", "", nil, srv.Client())
-			_, _, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
-				[]Repository{{Owner: "me", Name: "app"}}, []string{"linux"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(evidence) != 1 || evidence[0].Repo != (Repository{Owner: "me", Name: "app"}) {
-				t.Fatalf("evidence=%+v", evidence)
-			}
-			if evidence[0].Complete != tc.complete {
-				t.Fatalf("complete=%t want %t (runs=%d total=%d jobs=%d total=%d)",
-					evidence[0].Complete, tc.complete, tc.runs, tc.totalRuns, tc.jobs, tc.totalJobs)
-			}
-			if evidence[0].ScanStart.IsZero() {
-				t.Fatal("scan start not recorded")
-			}
-		})
-	}
-}
-
-func TestPageTruncatedConservatively(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		returned, total int
-		want            bool
-	}{
-		{name: "empty", returned: 0, total: 0},
-		{name: "partial page", returned: 1, total: 1},
-		{name: "total indicates more", returned: 1, total: 2, want: true},
-		{name: "full page without total", returned: queuePageSize, total: 0, want: true},
-		{name: "full page with matching total", returned: queuePageSize, total: queuePageSize, want: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := pageTruncated(tc.returned, tc.total); got != tc.want {
-				t.Fatalf("pageTruncated(%d, %d)=%t want %t", tc.returned, tc.total, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -1326,13 +1217,13 @@ func TestQueuedJobsWithSnapshotScanErrorReturnsNilOutputs(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "TEST_SNAPSHOT_ERR_TOKEN", "", nil, srv.Client())
-	got, queued, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
+	got, evidence, err := c.QueuedJobsWithSnapshot(context.Background(),
 		[]Repository{{Owner: "me", Name: "app"}, {Owner: "me", Name: "tool"}}, []string{"linux"})
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if got != nil || queued != nil || evidence != nil {
-		t.Fatalf("got=%v queued=%v evidence=%v, want nil outputs on scan error", got, queued, evidence)
+	if got != nil || evidence != nil {
+		t.Fatalf("got=%v evidence=%v, want nil outputs on scan error", got, evidence)
 	}
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {

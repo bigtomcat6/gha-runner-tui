@@ -206,7 +206,7 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		repos = append(repos, gh.Repository{Owner: owner, Name: repo})
 	}
 	queryCtx, cancelQuery := context.WithTimeout(ctx, waitSubcallTimeout)
-	jobs, _, scanEvidence, err := s.GitHub.QueuedJobsWithSnapshot(queryCtx, repos, p.Runner.Labels)
+	jobs, scanEvidence, err := s.GitHub.QueuedJobsWithSnapshot(queryCtx, repos, p.Runner.Labels)
 	cancelQuery()
 	if err != nil {
 		s.delayedJobs = nil
@@ -291,7 +291,7 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 	// An unreadable claim directory blocks tagged launches (fail closed) but
 	// still allows the first eligible untagged job, which needs no claim at all,
 	// so ordinary jobs keep running when the claim store is broken.
-	claims, pruneErr := s.pruneRunClaims(settings.watch, scanEvidence)
+	claims, pruneErr := s.pruneRunClaims(scanEvidence)
 	var (
 		selected gh.Job
 		ok       bool
