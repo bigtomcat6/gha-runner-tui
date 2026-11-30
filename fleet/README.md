@@ -102,6 +102,10 @@ host. Runtime and adopt `--match` values are limited to
 - `pending [HOST | drop HOST]` — center-only. Lists, details (names/actions/
   digests only) or drops pending state. A `blocked` pending is never retried;
   submit again or drop it.
+- `jobs` — center-only and read-only. Prints the cached F2 view written by
+  `serve`: running jobs, queued jobs, the host/profile each running job maps to,
+  and which hosts can take each queued job. It never calls GitHub or a node and
+  never reads the token file.
 - `adopt --match GLOB [--owner fleet|local] [--yes]` — same preview/execute
   flow for ownership-only changes. Previews are `adopt --dry-run`; execution
   uses the preview plan id. It never triggers a restart.
@@ -239,6 +243,66 @@ crash leaves the host `blocked`; it is never retried. A later submit or an
 explicit drop is the only way out. `blocked` reasons are fixed categories and
 never include YAML or node output.
 
+## Job view (F2)
+
+`serve` starts one additional worker thread for the job view. It runs on a
+fixed 60-second start-to-start cadence, independently of the slower F1
+`--interval-seconds` round, and skips missed ticks instead of replaying them.
+Its only write is `<state_dir>/jobs.json`, replaced atomically. Each tick probes
+the Instabox machine state through the documented `GET /v1/machines/<id>`
+without waking anything, reads the cached F1 node snapshots, and asks GitHub for
+queued and in-progress jobs.
+
+The GitHub token is read only from `GITHUB_TOKEN` in the process environment.
+The unit adds the optional
+`EnvironmentFile=-/etc/gha-fleet/github.env` line, so a missing file is not an
+error. The binary never opens, copies or prints that file. With no token it
+makes no GitHub request and `jobs` says the token is not configured.
+
+The node status contract must publish top-level `max_jobs` (`integer` or
+`null`) plus per-profile `repo` (`string` or `null`), `runner_name_prefix`,
+`labels`, and `managed_by`. When those fields are missing, `jobs` reports that
+the node needs an upgrade; the center never parses profile YAML as a fallback.
+Capacity counts live slot holders (`created`, `running`, `restarting`,
+`paused`); stale snapshots, `slot_error`, null `max_jobs`, and unknown or
+missing holder states are never reported as a free slot. A sleeping or cooling
+host keeps its last-known repository/label capability, but is not counted as
+free. On every read of the cached view, `jobs` rechecks the node-status and
+machine-observation ages instead of trusting the recorded fresh flag, and an
+F1 attempt that is newer than its `last_ok` and not `ok` (including `asleep`)
+makes that capacity unknown while the last-known profiles remain. A matching
+profile (fleet or local) must report `service.active` and `service.enabled`.
+Mode 1 (normal) can be eligible for a free slot. Mode 2 (delayed) is always
+shown as delayed with the job's GitHub queue age and configured delay, because
+the node's per-job grace starts when the node first sees the job and cannot be
+proven from GitHub timestamps; without local evidence it is never shown as
+ready or free.
+
+A running job maps to a host only when the status snapshot has the job's repo
+and either the exact holder runner name or one unambiguous
+`<runner_name_prefix>-YYYYMMDD-HHMMSS` match. Collisions are shown as ambiguous
+rather than guessed. Cooldown is shown only from verified Instabox
+`cooldownUntil`/`cooldownReason` fields on a non-running machine. A nonempty
+`cooldownReason` blocks even when `cooldownUntil` is absent or already past; an
+expiry is displayed only while it is still in the future. A running machine
+stays awake and overrides cooldown metadata, matching the existing controller
+semantics.
+
+GitHub responses are conditional (`If-None-Match`; a 304 reuses the parsed
+page), and rate-limit handling slows to five minutes below 1000 remaining and
+pauses until the reset below 300. A failed, paused or skipped poll keeps the
+previous jobs and the previous last-success timestamp; it never turns into an
+empty result. The poller reads only `actions/runs?status=queued` and
+`actions/runs?status=in_progress`; it deliberately does not add a separate
+`pending` run filter, so a job whose run is still pending may not appear until
+GitHub moves the run to queued or in-progress. The poller keeps the
+authoritative owning run ID from the run listing that already drove the jobs
+request. A job is eligible only when it carries exactly one canonical numeric
+`run-<id>` label equal to its positive run ID; a mismatched, noncanonical,
+multiple, or snapshot without a run ID is not eligible. Older snapshots without
+the field are treated as unknown rather than guessed. Nonnumeric `run-*`
+labels are ordinary exact labels, like the Go runner.
+
 ## Center wrapper and least privilege
 
 `deploy/gha-fleet-wrapper` is the repository template for
@@ -246,6 +310,7 @@ never include YAML or node output.
 
 ```
 status --cached
+jobs
 gate <host>
 submit <host>
 pending [<host> | drop <host>]
@@ -255,11 +320,11 @@ All other arguments, flags, host shapes, executable paths and environment
 variables are rejected. It always runs the binary with
 `--dir /etc/gha-fleet` under `env -i`, a fixed `PATH`, `umask 077` and `cd /`.
 `gate` runs as root because the controller journal requires journal access;
-`submit`, `pending` and `status --cached` run as the unprivileged `gha-fleet`
+`jobs`, `submit`, `pending` and `status --cached` run as the unprivileged `gha-fleet`
 state owner. `submit` pipes at most 1 MiB + 1 byte to the validator, which
 rejects the oversized document. Deployment must install the template with
 `@SUDO@` and `@BIN@` replaced and add the narrow sudoers rules documented in
-the script. Credential files and paths are unchanged.
+the script. It forwards no `GITHUB_TOKEN`; `jobs` reads the snapshot instead.
 
 ## Service unit template
 
@@ -298,7 +363,11 @@ periods).
 so systemd refuses to start when the file is absent. systemd reads it as root
 before dropping privileges. The file must define every environment variable
 named by `instabox_api_key_env`; keys never belong in `fleet.toml`, the unit,
-or this repository, and no sample env file is shipped. `MemoryMax=32M`,
+or this repository, and no sample env file is shipped. Its sibling
+`EnvironmentFile=-/etc/gha-fleet/github.env` is optional and supplies only the
+read-only F2 token. F2 adds a single worker with a 2 MiB stack and a bounded
+poller cache; `jobs.json` stores the filtered list (at most 1000 jobs), so the
+32 MiB unit cap is unchanged. `MemoryMax=32M`,
 `Restart=on-failure`, `RestartSec=10s` and `StateDirectory=gha-fleet`
 bound the loop; `StateDirectory` also makes the state directory writable under
 `ProtectSystem=strict`.
@@ -313,7 +382,8 @@ bound the loop; `StateDirectory` also makes the state directory writable under
 | `/etc/gha-fleet` | `root:gha-fleet` | `0750` | Config directory; no `hosts/` subtree is needed. |
 | `/etc/gha-fleet/fleet.toml` | `root:gha-fleet` | `0640` | Shared host config; `state_dir` must be `/var/lib/gha-fleet`. |
 | `/etc/gha-fleet/instabox.env` | `gha-fleet:gha-fleet` | `0600` | Required key material, created by the operator once deployment is authorized. |
-| `/var/lib/gha-fleet` | `gha-fleet:gha-fleet` | `0700` | `serve.lock`, `snapshots/`, `pending/`; created by `StateDirectory`. |
+| `/etc/gha-fleet/github.env` | `root:root` | `0600` | Optional read-only GitHub token for the F2 job view; absent means no GitHub requests. |
+| `/var/lib/gha-fleet` | `gha-fleet:gha-fleet` | `0700` | `serve.lock`, `snapshots/`, `pending/`, `jobs.json`; created by `StateDirectory`. |
 
 Runtime files under the state directory inherit `UMask=0077` and are normally
 `0600`. Because the directory is `0700`, run `status --cached` as gha-fleet

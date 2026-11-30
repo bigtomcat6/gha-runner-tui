@@ -500,9 +500,13 @@ func writeStatus(w io.Writer, d app.Dashboard, jsonOutput bool) error {
 			State     state.ContainerStatus `json:"state"`
 		}
 		type profileDTO struct {
-			Name      string                 `json:"name"`
-			Admission *state.AdmissionPolicy `json:"admission,omitempty"`
-			Service   struct {
+			Name             string                 `json:"name"`
+			Repo             *string                `json:"repo"`
+			RunnerNamePrefix string                 `json:"runner_name_prefix"`
+			Labels           []string               `json:"labels"`
+			ManagedBy        string                 `json:"managed_by"`
+			Admission        *state.AdmissionPolicy `json:"admission,omitempty"`
+			Service          struct {
 				Active  state.SystemdStatus `json:"active"`
 				Enabled bool                `json:"enabled"`
 			} `json:"service"`
@@ -530,14 +534,33 @@ func writeStatus(w io.Writer, d app.Dashboard, jsonOutput bool) error {
 		output := struct {
 			SlotHolders   []slotDTO         `json:"slot_holders"`
 			SlotError     *string           `json:"slot_error"`
+			MaxJobs       *int              `json:"max_jobs"`
 			Profiles      []profileDTO      `json:"profiles"`
 			ProfileErrors []profileErrorDTO `json:"profile_errors"`
-		}{SlotHolders: []slotDTO{}, SlotError: d.SlotError, Profiles: []profileDTO{}, ProfileErrors: []profileErrorDTO{}}
+		}{SlotHolders: []slotDTO{}, SlotError: d.SlotError, MaxJobs: d.MaxJobs, Profiles: []profileDTO{}, ProfileErrors: []profileErrorDTO{}}
 		for _, c := range d.SlotHolders {
 			output.SlotHolders = append(output.SlotHolders, slotDTO{c.Profile, c.Name, c.RunnerName, c.State})
 		}
 		for _, p := range d.Profiles {
-			item := profileDTO{Name: p.Profile.Name, Admission: p.Admission, Health: p.Health, Errors: append([]string{}, p.Errors...)}
+			var repo *string
+			if target, err := p.Profile.ResolveTarget(); err == nil && target.Scope == config.TargetScopeRepository {
+				slug := target.Owner + "/" + target.Repo
+				repo = &slug
+			}
+			runnerNamePrefix := p.Profile.Runner.NamePrefix
+			if runnerNamePrefix == "" {
+				runnerNamePrefix = p.Profile.Name
+			}
+			item := profileDTO{
+				Name:             p.Profile.Name,
+				Repo:             repo,
+				RunnerNamePrefix: runnerNamePrefix,
+				Labels:           append([]string{}, p.Profile.Runner.Labels...),
+				ManagedBy:        p.Profile.EffectiveManagedBy(),
+				Admission:        p.Admission,
+				Health:           p.Health,
+				Errors:           append([]string{}, p.Errors...),
+			}
 			item.RestartPending = p.RestartPending
 			item.Service.Active, item.Service.Enabled = p.Service.Active, p.Service.Enabled
 			item.Loop.State, item.Loop.LastError = p.DisplayLoopState, p.Loop.LastError

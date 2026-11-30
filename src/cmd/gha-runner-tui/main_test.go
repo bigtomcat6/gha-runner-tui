@@ -267,6 +267,7 @@ func newCLIFixture(t *testing.T) *cliFixture {
 	f.manager.Runner = runner
 	f.manager.SystemdUnitDir = f.units
 	f.manager.Service.LegacyServiceDir = f.units
+	f.manager.Service.HostPolicyPath = filepath.Join(f.root, "host-policy.json")
 	// Status exercises per-profile failure without credentials or real HTTP.
 	f.manager.Service.GitHubForProfile = nil
 	f.manager.LockPath = filepath.Join(f.root, "apply.lock")
@@ -456,7 +457,7 @@ func TestWriteStatusStrictDTOAndText(t *testing.T) {
 	if err := writeStatus(&out, d, true); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"slot_holders":[{"profile":"p","container":"c","runner":"r","state":"created"}],"slot_error":null,"profiles":[{"name":"p","service":{"active":"active","enabled":true},"loop":{"state":"running-job","last_transition_at":"2026-10-07T00:00:00Z","last_error":"loop problem"},"container":{"name":"c","state":"created"},"github":{"state":"online","busy":"yes"},"health":"running","restart_pending":false,"errors":["first","second"]}],"profile_errors":[{"path":"bad.yaml","error":"bad YAML"}]}` + "\n"
+	want := `{"slot_holders":[{"profile":"p","container":"c","runner":"r","state":"created"}],"slot_error":null,"max_jobs":null,"profiles":[{"name":"p","repo":null,"runner_name_prefix":"p","labels":[],"managed_by":"local","service":{"active":"active","enabled":true},"loop":{"state":"running-job","last_transition_at":"2026-10-07T00:00:00Z","last_error":"loop problem"},"container":{"name":"c","state":"created"},"github":{"state":"online","busy":"yes"},"health":"running","restart_pending":false,"errors":["first","second"]}],"profile_errors":[{"path":"bad.yaml","error":"bad YAML"}]}` + "\n"
 	if out.String() != want {
 		t.Fatalf("JSON= %s want %s", out.String(), want)
 	}
@@ -464,7 +465,7 @@ func TestWriteStatusStrictDTOAndText(t *testing.T) {
 	if err := writeStatus(&out, app.Dashboard{}, true); err != nil {
 		t.Fatal(err)
 	}
-	if out.String() != "{\"slot_holders\":[],\"slot_error\":null,\"profiles\":[],\"profile_errors\":[]}\n" {
+	if out.String() != "{\"slot_holders\":[],\"slot_error\":null,\"max_jobs\":null,\"profiles\":[],\"profile_errors\":[]}\n" {
 		t.Fatalf("empty JSON=%s", out.String())
 	}
 	d.Profiles[0].Loop = state.LoopState{}
@@ -575,7 +576,7 @@ func TestCLIStatusReadOnlyAndPartialFailuresRemainSuccess(t *testing.T) {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
-			if !reflect.DeepEqual(keys, []string{"profile_errors", "profiles", "slot_error", "slot_holders"}) || string(data["slot_error"]) != `"ps unavailable"` {
+			if !reflect.DeepEqual(keys, []string{"max_jobs", "profile_errors", "profiles", "slot_error", "slot_holders"}) || string(data["max_jobs"]) != `1` || string(data["slot_error"]) != `"ps unavailable"` {
 				t.Fatalf("status JSON=%s", out)
 			}
 		} else if !strings.Contains(out, "SLOT: unknown") || strings.Contains(out, "SLOT: free") || !strings.Contains(out, "bad.yaml") || !strings.Contains(out, "profile service unavailable") {
@@ -589,6 +590,98 @@ func TestCLIStatusReadOnlyAndPartialFailuresRemainSuccess(t *testing.T) {
 	f.calls = nil
 	if code, _, _ := f.run(t, "status"); code != 1 || len(f.calls) != 0 {
 		t.Fatalf("global error code=%d calls=%v", code, f.calls)
+	}
+}
+
+func TestCLIStatusJSONSchedulingMetadataNoGitHub(t *testing.T) {
+	f := newCLIFixture(t)
+	f.manager.Service.GitHubForProfile = func(config.GlobalConfig, config.Profile) app.GitHubClient {
+		t.Fatal("--no-github queried GitHub")
+		return nil
+	}
+	policyPath := filepath.Join(f.root, "host-policy.json")
+	f.manager.Service.HostPolicyPath = policyPath
+	writeCLIFile(t, policyPath, `{"max_jobs":4}`)
+	writeCLIFile(t, filepath.Join(f.profiles, "p.yaml"), fmt.Sprintf(`name: p
+repo: {owner: me, name: app}
+service: {name: gha-p.service}
+runner: {labels: [linux, x64]}
+docker: {image: image:test, container_name_prefix: gha-p, cpus: "1", memory: 1g}
+loop: {state_file: %s}
+managed_by: fleet
+`, filepath.Join(f.root, "state", "p.json")))
+	writeCLIFile(t, filepath.Join(f.profiles, "org.yaml"), fmt.Sprintf(`name: org
+target: {scope: organization, org: Example}
+runner: {environment: base, name_prefix: orgbase, labels: [linux]}
+runner_group: {name: example-base}
+service: {name: gha-org.service}
+docker: {image: image:test, container_name_prefix: gha-org, cpus: "1", memory: 1g}
+loop: {state_file: %s}
+`, filepath.Join(f.root, "state", "org.json")))
+	before := snapshotCLIDirectory(t, f.profiles)
+	code, out, stderr := f.run(t, "status", "--json", "--no-github")
+	var data struct {
+		MaxJobs     *int              `json:"max_jobs"`
+		SlotHolders []json.RawMessage `json:"slot_holders"`
+		SlotError   *string           `json:"slot_error"`
+		Profiles    []struct {
+			Name             string   `json:"name"`
+			Repo             *string  `json:"repo"`
+			RunnerNamePrefix string   `json:"runner_name_prefix"`
+			Labels           []string `json:"labels"`
+			ManagedBy        string   `json:"managed_by"`
+			Admission        *struct {
+				Mode         int `json:"mode"`
+				DelaySeconds int `json:"delay_seconds"`
+			} `json:"admission"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal([]byte(out), &data); err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || stderr != "" || data.MaxJobs == nil || *data.MaxJobs != 4 || data.SlotError != nil || len(data.SlotHolders) != 0 || len(data.Profiles) != 2 {
+		t.Fatalf("status=%s code=%d stderr=%q", out, code, stderr)
+	}
+	byName := map[string]int{}
+	for i, profile := range data.Profiles {
+		byName[profile.Name] = i
+	}
+	repoIndex, ok := byName["p"]
+	if !ok {
+		t.Fatalf("repository profile missing: %s", out)
+	}
+	orgIndex, ok := byName["org"]
+	if !ok {
+		t.Fatalf("organization profile missing: %s", out)
+	}
+	repoProfile := data.Profiles[repoIndex]
+	if repoProfile.Repo == nil || *repoProfile.Repo != "me/app" || repoProfile.RunnerNamePrefix != "p" || !reflect.DeepEqual(repoProfile.Labels, []string{"linux", "x64"}) || repoProfile.ManagedBy != "fleet" || repoProfile.Admission == nil || repoProfile.Admission.Mode != 1 || repoProfile.Admission.DelaySeconds != 60 {
+		t.Fatalf("repository profile=%+v", repoProfile)
+	}
+	orgProfile := data.Profiles[orgIndex]
+	if orgProfile.Repo != nil || orgProfile.RunnerNamePrefix != "orgbase" || !reflect.DeepEqual(orgProfile.Labels, []string{"linux"}) || orgProfile.ManagedBy != "local" {
+		t.Fatalf("organization profile=%+v", orgProfile)
+	}
+	if after := snapshotCLIDirectory(t, f.profiles); !reflect.DeepEqual(before, after) {
+		t.Fatalf("status wrote profiles: before=%v after=%v", before, after)
+	}
+
+	for _, policy := range []string{
+		`{"max_jobs":0}`,
+		`{}`,
+		`{"max_jobs":4,"min_docker_free_bytes":1}`,
+	} {
+		writeCLIFile(t, policyPath, policy)
+		code, out, stderr = f.run(t, "status", "--json", "--no-github")
+		var invalid struct {
+			MaxJobs *int `json:"max_jobs"`
+		}
+		if err := json.Unmarshal([]byte(out), &invalid); err != nil || code != 0 || stderr != "" || invalid.MaxJobs != nil {
+			t.Fatalf("policy %s status=%s code=%d stderr=%q decode=%v", policy, out, code, stderr, err)
+		}
+		if after := snapshotCLIDirectory(t, f.profiles); !reflect.DeepEqual(before, after) {
+			t.Fatalf("policy %s status wrote profiles: before=%v after=%v", policy, before, after)
+		}
 	}
 }
 

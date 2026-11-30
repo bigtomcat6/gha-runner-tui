@@ -29,6 +29,7 @@ Commands:
   gate HOST
   submit HOST
   pending [HOST | drop HOST]
+  jobs
   serve [--interval-seconds N]
 
 Global options:
@@ -85,6 +86,7 @@ enum Command {
     Pending {
         args: Vec<String>,
     },
+    Jobs,
 }
 
 pub fn run() -> i32 {
@@ -117,6 +119,7 @@ pub fn run() -> i32 {
         Command::Gate { host } => return commands::gate_command(&config, host),
         Command::Submit { host } => return commands::submit_command(&config, host),
         Command::Pending { args } => return commands::pending_command(&config, args),
+        Command::Jobs => return crate::jobs::command(&config),
         _ => {}
     }
     let selected = match select_hosts(&config, &parsed.hosts) {
@@ -187,6 +190,7 @@ pub fn run() -> i32 {
             delay_seconds,
         } => commands::runtime(&ctx, &selected, op, &glob, mode, delay_seconds),
         Command::Gate { .. } | Command::Submit { .. } | Command::Pending { .. } => 1,
+        Command::Jobs => 1,
     }
 }
 
@@ -541,6 +545,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 return Err("pending accepts only [HOST | drop HOST]".into());
             }
             Command::Pending { args: positionals }
+        }
+        "jobs" => {
+            if json
+                || cached
+                || prune
+                || yes
+                || force
+                || glob.is_some()
+                || owner.is_some()
+                || delay_seconds.is_some()
+                || interval_seconds.is_some()
+                || !hosts.is_empty()
+                || !positionals.is_empty()
+            {
+                return Err("jobs accepts no arguments".into());
+            }
+            Command::Jobs
         }
         "serve" => {
             if json
