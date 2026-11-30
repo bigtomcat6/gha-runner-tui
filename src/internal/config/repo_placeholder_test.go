@@ -426,6 +426,50 @@ func TestRepoPlaceholderIncludesAnonymousVolumesInLongestPrefix(t *testing.T) {
 	}
 }
 
+func TestRepoPlaceholderMountPrecedence(t *testing.T) {
+	t.Parallel()
+	const bind = "/srv/cache:/home/runner/cache"
+	const outerBind = "/srv/outer:/home/runner"
+	const anonymous = "/home/runner/cache/."
+	tests := []struct {
+		name    string
+		volumes []string
+		wantErr string
+	}{
+		{name: "normalized absolute anonymous before bind", volumes: []string{anonymous, bind}},
+		{name: "normalized absolute anonymous after bind", volumes: []string{bind, anonymous}},
+		{name: "unrelated relative anonymous", volumes: []string{"home/runner/cache-other", bind}},
+		{name: "deeper relative anonymous", volumes: []string{outerBind, "home/runner/cache"}, wantErr: "relative anonymous"},
+		{name: "equal relative anonymous", volumes: []string{bind, "home/runner/cache"}, wantErr: "relative anonymous"},
+		{name: "relative anonymous alias with parent segments", volumes: []string{"../../home/runner/cache", bind}, wantErr: "relative anonymous"},
+		{name: "relative anonymous ancestor can obscure bind", volumes: []string{bind, "../../../../home/runner"}, wantErr: "relative anonymous"},
+		{name: "distinct explicit mounts with equal expanded destination", volumes: []string{bind, "named:/home/runner/{repo}", "/srv/other:/home/runner/model-router"}, wantErr: "duplicate"},
+		{name: "distinct explicit mounts with equal normalized destination", volumes: []string{bind, "named:/home/runner/cache/."}, wantErr: "duplicate"},
+		{name: "identical explicit specs are deduplicated by Docker CLI", volumes: []string{bind, bind}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := repoPlaceholderProfile("model-router")
+			p.Docker.Env = map[string]string{"TMPDIR": "/home/runner/cache/{repo}"}
+			p.Docker.Volumes = tt.volumes
+			got, err := p.ExpandRepoPlaceholder()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("expected %q error, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			want := ProjectDirectory{Base: "/srv/cache", Path: "/srv/cache/model-router"}
+			if err != nil || len(got.Directories) != 1 || got.Directories[0] != want || !equalStringSlice(got.DockerSources, []string{"/srv/cache"}) {
+				t.Fatalf("expected directory %+v and its bind source, got %+v, %v", want, got, err)
+			}
+			if !equalStringSlice(got.Volumes, tt.volumes) {
+				t.Fatalf("Docker volume arguments changed: %v", got.Volumes)
+			}
+		})
+	}
+}
+
 func TestRepoPlaceholderValidatesAnonymousVolumeDestination(t *testing.T) {
 	t.Parallel()
 	p := repoPlaceholderProfile("model-router")

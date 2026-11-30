@@ -340,6 +340,76 @@ func TestPrepareProjectDirectoriesFailureBeforePublishLeavesNothing(t *testing.T
 	}
 }
 
+func TestPrepareProjectDirectoriesReportsStageCleanupFailure(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "model-router")
+	stop := errors.New("stop before publish")
+	hook := func(destFd int, name string) error {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected only the staging directory, got %v", entries)
+		}
+		if err := os.WriteFile(filepath.Join(base, entries[0].Name(), "keep"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return stop
+	}
+	err := prepareProjectDirectoryWithHook(ProjectDirectory{Base: base, Path: target}, hook)
+	if !errors.Is(err, stop) || !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("expected both preparation and staging cleanup errors, got %v", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed preparation published target: %v", err)
+	}
+}
+
+func TestPrepareProjectDirectoriesStagesInProtectedParent(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	base := filepath.Join(root, "shared")
+	if err := os.Mkdir(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "model-router")
+	if err := PrepareProjectDirectories([]ProjectDirectory{{Base: base, Path: target}}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o777 {
+		t.Fatalf("project directory did not inherit shared parent's mode: %v %v", info, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 || entries[0].Name() != "shared" {
+		t.Fatalf("protected parent contains staging residue: %v %v", entries, err)
+	}
+}
+
+func TestProjectStagingParentRejectsSameDeviceDifferentMount(t *testing.T) {
+	t.Parallel()
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || !strings.Contains(string(mountinfo), " /proc/bus ") {
+		t.Skip("requires a separate /proc/bus mount, as in a default Docker container")
+	}
+	handles, err := openAbsoluteDirectoryChain("/proc/bus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeProjectDirHandles(handles)
+	destination := len(handles) - 1
+	if handles[destination].stat.Dev != handles[destination-1].stat.Dev {
+		t.Skip("requires /proc and /proc/bus to share a device number")
+	}
+	// Use real mount fds but model a runner-owned mount root without changing procfs.
+	handles[destination].stat.Uid = uint32(os.Geteuid()) + 1
+	if got, err := findProjectStagingParent(handles, destination); got != -1 || err == nil || !strings.Contains(err.Error(), "no protected staging ancestor") {
+		t.Fatalf("expected no protected staging ancestor on the mount, got index %d, error %v", got, err)
+	}
+}
+
 func TestProjectDirStagingParentSafe(t *testing.T) {
 	t.Parallel()
 	euid := os.Geteuid()

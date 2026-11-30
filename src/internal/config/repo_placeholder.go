@@ -45,6 +45,7 @@ type volumeMount struct {
 	container    string
 	hostOriginal string
 	anonymous    bool
+	relative     bool
 }
 
 type dockerVolumeParts struct {
@@ -107,6 +108,7 @@ func (p Profile) expandRepoPlaceholder(repo string) (RepoExpansion, error) {
 	}
 
 	mounts := make([]volumeMount, 0, len(p.Docker.Volumes))
+	explicitMounts := make(map[string]string)
 	directories := make([]ProjectDirectory, 0)
 	seen := make(map[string]bool)
 	addDirectory := func(base, target string) {
@@ -138,26 +140,27 @@ func (p Profile) expandRepoPlaceholder(repo string) (RepoExpansion, error) {
 		}
 		host := replace(parsed.host)
 		container := replace(parsed.container)
+		if strings.Contains(parsed.container, RepoPlaceholder) {
+			if err := validateCleanPathOnly(container, field+" container path"); err != nil {
+				return RepoExpansion{}, err
+			}
+		}
 		mount := volumeMount{
-			host: host,
-			// Docker normalizes container destinations, so match against the
-			// same path Docker will mount. Host-side paths are never normalized.
-			container:    path.Clean(container),
+			host:         host,
+			container:    path.Clean("/" + container), // relative anonymous mounts resolve from the container root
 			hostOriginal: parsed.host,
 			anonymous:    parsed.anonymous,
+			relative:     !path.IsAbs(container),
 		}
 		if parsed.anonymous {
-			// A destination-only volume is anonymous: Docker creates it at the
-			// container path. It still shadows less specific mounts, so keep it
-			// for longest-prefix matching, but it has no host directory to create.
-			if strings.Contains(parsed.container, RepoPlaceholder) {
-				if err := validateCleanPathOnly(container, field+" container path"); err != nil {
-					return RepoExpansion{}, err
-				}
-			}
 			mounts = append(mounts, mount)
 			continue
 		}
+		if previous, ok := explicitMounts[mount.container]; ok && previous != expanded {
+			return RepoExpansion{}, fmt.Errorf("%s: duplicate explicit mount destination %q", field, mount.container)
+		}
+		// Docker CLI deduplicates identical -v arguments before submitting them.
+		explicitMounts[mount.container] = expanded
 		if strings.Contains(parsed.host, RepoPlaceholder) {
 			if !path.IsAbs(host) {
 				return RepoExpansion{}, fmt.Errorf("%s host path %q must be absolute after %s substitution", field, host, RepoPlaceholder)
@@ -174,11 +177,6 @@ func (p Profile) expandRepoPlaceholder(repo string) (RepoExpansion, error) {
 			}
 			addDirectory(base, host)
 			addDockerSource(host)
-		}
-		if strings.Contains(parsed.container, RepoPlaceholder) {
-			if err := validateCleanPathOnly(container, field+" container path"); err != nil {
-				return RepoExpansion{}, err
-			}
 		}
 		mounts = append(mounts, mount)
 	}
@@ -360,20 +358,21 @@ func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDire
 		return ProjectDirectory{}, "", err
 	}
 	var best *volumeMount
-	bestLen := -1
 	for i := range mounts {
-		container := mounts[i].container
-		if container == "" {
+		mount := &mounts[i]
+		container := mount.container
+		if container != "/" && value != container && !strings.HasPrefix(value, container+"/") {
 			continue
 		}
-		if container != "/" {
-			container = strings.TrimSuffix(container, "/")
+		if mount.relative {
+			// The Engine keeps relative anonymous destinations separate from
+			// absolute mount keys. The runtime may stack or obscure mounts.
+			return ProjectDirectory{}, "", fmt.Errorf("%s %q overlaps relative anonymous docker volume at %q; use an absolute destination", field, value, container)
 		}
-		matched := container == "/" && strings.HasPrefix(value, "/") ||
-			container != "/" && (value == container || strings.HasPrefix(value, container+"/"))
-		if matched && len(container) > bestLen {
-			best = &mounts[i]
-			bestLen = len(container)
+		// Docker skips an absolute anonymous volume when that normalized
+		// destination already has an explicit mount, regardless of CLI order.
+		if best == nil || len(container) > len(best.container) || (container == best.container && best.anonymous && !mount.anonymous) {
+			best = mount
 		}
 	}
 	if best == nil {
@@ -388,12 +387,7 @@ func mapProjectDirectory(value, field string, mounts []volumeMount) (ProjectDire
 	if err := validateCleanPath(best.host, field+" volume host path"); err != nil {
 		return ProjectDirectory{}, "", err
 	}
-	prefix := best.container
-	if prefix != "/" {
-		prefix = strings.TrimSuffix(prefix, "/")
-	}
-	relative := strings.TrimPrefix(value, prefix)
-	relative = strings.TrimPrefix(relative, "/")
+	relative := strings.TrimPrefix(strings.TrimPrefix(value, best.container), "/")
 	hostPath := best.host
 	if relative != "" {
 		if hostPath == "/" {

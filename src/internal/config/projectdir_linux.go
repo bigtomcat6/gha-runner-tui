@@ -49,7 +49,7 @@ type projectStage struct {
 
 // PrepareProjectDirectories ensures each target descends from its existing real
 // Base using an fd chain that never follows symlinks. The whole missing suffix
-// is built in a private staging directory on the same filesystem, initialized
+// is built in a private staging directory on the same mount, initialized
 // with the existing parent's uid, gid and permission bits, and published with
 // an atomic no-replace rename. Existing directories are never metadata-mutated.
 func PrepareProjectDirectories(dirs []ProjectDirectory) error {
@@ -127,16 +127,17 @@ func publishProjectSuffix(handles []projectDirHandle, destination int, missing [
 	}
 	if beforePublish != nil {
 		if err := beforePublish(dest.fd, missing[0]); err != nil {
-			stage.cleanup()
-			return err
+			return errors.Join(err, stage.cleanup())
 		}
 	}
 	err = renameProjectDirNoReplace(stage.rootFd, missing[0], dest.fd, missing[0])
 	if err == nil {
-		stage.removeRoot()
-		return nil
+		return stage.removeRoot()
 	}
-	stage.cleanup()
+	if cleanupErr := stage.cleanup(); cleanupErr != nil {
+		// Do not retry a conflict if doing so would hide staging residue.
+		return errors.Join(fmt.Errorf("publish project directory: %w", err), cleanupErr)
+	}
 	switch {
 	case errors.Is(err, syscall.EEXIST):
 		if err := verifyExistingProjectDir(dest.fd, missing[0]); err != nil {
@@ -149,28 +150,54 @@ func publishProjectSuffix(handles []projectDirHandle, destination int, missing [
 		errors.Is(err, syscall.EOPNOTSUPP):
 		// Never fall back to a regular rename: without RENAME_NOREPLACE the
 		// publication could replace an unverified existing name.
-		return fmt.Errorf("atomic no-replace publish is unsupported or crosses filesystems: %w", err)
+		return fmt.Errorf("atomic no-replace publish is unsupported or crosses mounts: %w", err)
 	default:
 		return fmt.Errorf("publish project directory: %w", err)
 	}
 }
 
 // findProjectStagingParent picks the nearest ancestor either owned by root or
-// by the loop's effective uid with a private/sticky mode, on the same
-// filesystem as the publication parent. In production the loop runs as root,
-// so this is a root/private same-mount staging parent.
+// by the loop's effective uid with a private/sticky mode, on the same mount as
+// the publication parent. Device numbers alone cannot distinguish bind mounts.
 func findProjectStagingParent(handles []projectDirHandle, destination int) (int, error) {
-	dev := handles[destination].stat.Dev
 	euid := os.Geteuid()
-	for i := destination; i >= 0; i-- {
-		if handles[i].stat.Dev != dev {
+	if projectDirStagingParentSafe(&handles[destination].stat, euid) {
+		return destination, nil
+	}
+	mountID, err := projectDirMountID(handles[destination].fd)
+	if err != nil {
+		return -1, err
+	}
+	for i := destination - 1; i >= 0; i-- {
+		if !projectDirStagingParentSafe(&handles[i].stat, euid) {
 			continue
 		}
-		if projectDirStagingParentSafe(&handles[i].stat, euid) {
+		candidateID, err := projectDirMountID(handles[i].fd)
+		if err != nil {
+			return -1, err
+		}
+		if candidateID == mountID {
 			return i, nil
 		}
 	}
-	return -1, errors.New("no root/private trusted staging directory on the same filesystem")
+	return -1, errors.New("no protected staging ancestor on the destination mount")
+}
+
+func projectDirMountID(fd int) (uint64, error) {
+	info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd))
+	if err != nil {
+		return 0, fmt.Errorf("read mount ID for directory fd %d: %w", fd, err)
+	}
+	for line := range strings.SplitSeq(string(info), "\n") {
+		if value, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			id, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("parse mount ID for directory fd %d: %w", fd, err)
+			}
+			return id, nil
+		}
+	}
+	return 0, fmt.Errorf("mount ID missing for directory fd %d", fd)
 }
 
 func projectDirStagingParentSafe(stat *syscall.Stat_t, euid int) bool {
@@ -315,8 +342,7 @@ func createProjectStage(parentFd int, names []string, metadata *syscall.Stat_t) 
 		if current != rootFd {
 			syscall.Close(current)
 		}
-		stage.cleanup()
-		return nil, err
+		return nil, errors.Join(err, stage.cleanup())
 	}
 	for _, name := range names {
 		if err := syscall.Mkdirat(current, name, projectDirStageMode); err != nil {
@@ -356,13 +382,11 @@ func createProjectStageRoot(parentFd int) (string, int, error) {
 		}
 		fd, stat, err := openProjectDirAt(parentFd, name)
 		if err != nil {
-			_ = removeProjectDirAt(parentFd, name)
-			return "", -1, fmt.Errorf("open private staging directory: %w", err)
+			return "", -1, errors.Join(fmt.Errorf("open private staging directory: %w", err), removeProjectStageRoot(parentFd, name))
 		}
 		if int(stat.Uid) != os.Geteuid() || stat.Mode&0o077 != 0 {
 			syscall.Close(fd)
-			_ = removeProjectDirAt(parentFd, name)
-			return "", -1, errors.New("private staging directory ownership or mode changed")
+			return "", -1, errors.Join(errors.New("private staging directory ownership or mode changed"), removeProjectStageRoot(parentFd, name))
 		}
 		return name, fd, nil
 	}
@@ -388,10 +412,7 @@ func verifyExistingProjectDir(parentFd int, name string) error {
 	return nil
 }
 
-func (s *projectStage) cleanup() {
-	if s.rootFd < 0 {
-		return
-	}
+func (s *projectStage) cleanup() error {
 	for depth := s.built - 1; depth >= 0; depth-- {
 		fds, err := openProjectStagePrefix(s.rootFd, s.names, depth)
 		if err != nil {
@@ -406,18 +427,20 @@ func (s *projectStage) cleanup() {
 			syscall.Close(fd)
 		}
 	}
-	_ = removeProjectDirAt(s.parentFd, s.name)
-	syscall.Close(s.rootFd)
-	s.rootFd = -1
+	// If an inner removal left residue, removing the stage root also fails.
+	return s.removeRoot()
 }
 
-func (s *projectStage) removeRoot() {
-	if s.rootFd < 0 {
-		return
-	}
+func (s *projectStage) removeRoot() error {
 	syscall.Close(s.rootFd)
-	s.rootFd = -1
-	_ = removeProjectDirAt(s.parentFd, s.name)
+	return removeProjectStageRoot(s.parentFd, s.name)
+}
+
+func removeProjectStageRoot(parentFd int, name string) error {
+	if err := removeProjectDirAt(parentFd, name); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("remove private staging directory %q: %w", name, err)
+	}
+	return nil
 }
 
 // openProjectStagePrefix opens the first depth staged directory names below
