@@ -46,6 +46,14 @@ func cycleServer(t *testing.T, f *cycleHTTP) *httptest.Server {
 		q := r.URL.Query()
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/repos/me/app/actions/runs":
+			if q.Get("status") == "" {
+				// Bounded fallback when the filtered scans find nothing.
+				if len(q) != 1 || q.Get("per_page") != "100" {
+					t.Errorf("fallback runs query: %s", r.URL)
+				}
+				fmt.Fprint(w, `{"workflow_runs":[]}`)
+				return
+			}
 			if len(q) != 2 || q.Get("per_page") != "100" || (q.Get("status") != "queued" && q.Get("status") != "in_progress" && q.Get("status") != "pending") {
 				t.Errorf("runs query: %s", r.URL)
 			}
@@ -119,9 +127,14 @@ func TestCycleNoJobsDoesNotTakeLock(t *testing.T) {
 	}))
 	s.TryLock = func() (func() error, bool, error) { t.Fatal("lock called without jobs"); return nil, false, nil }
 	s.restartCount = 4
+	var stderr bytes.Buffer
+	s.Stderr = &stderr
 	got, err := s.runCycle(context.Background(), p, settings)
 	if err != nil || got.state != state.LoopSleeping || s.restartCount != 4 {
 		t.Fatalf("cycle=%+v err=%v", got, err)
+	}
+	if strings.Contains(stderr.String(), "queue fallback") {
+		t.Fatalf("ordinary idle poll logged a fallback anomaly: %q", stderr.String())
 	}
 	if queries != 1 || f.posts.Load() != 0 {
 		t.Fatalf("cleanup queries=%d registrations=%d", queries, f.posts.Load())

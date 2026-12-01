@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"syscall"
 	"time"
@@ -27,7 +28,8 @@ import (
 // The cache is an optimisation only. Any cache I/O problem falls back to a
 // direct request, entries are keyed by API base URL, a token fingerprint and
 // the request path (never the token itself), and failed responses are never
-// stored or shared.
+// stored or shared as data. Fallback failure markers are body-free and only
+// suppress an immediate retry for their cooldown.
 type hostCache struct {
 	dir string
 	ttl time.Duration
@@ -39,7 +41,18 @@ const (
 	// sits next to the host capacity lock and is cleared on reboot.
 	DefaultHostCacheDir = "/run/gha-runner-tui/github"
 
-	queueShareTTL          = 20 * time.Second
+	queueShareTTL = 20 * time.Second
+	// queueFallbackDiscoveryTTL is the independent cooldown for the bounded
+	// unfiltered runs page. Registration token invalidation deliberately does
+	// not reset it, so a launch does not make every profile re-discover.
+	queueFallbackDiscoveryTTL = 2 * time.Minute
+	// queueFallbackFoundTTL is short: job observations are hints rechecked
+	// against newer normal scans and revalidated before registration, never
+	// authoritative launch evidence for the whole discovery cooldown.
+	queueFallbackFoundTTL = time.Minute
+	// queueFallbackIdleTTL backs off empty observations and failures so a
+	// fallback miss or backend error cannot become a per-poll retry storm.
+	queueFallbackIdleTTL   = 2 * time.Minute
 	conditionalMaxAge      = time.Hour
 	conditionalMaxEntries  = 512
 	conditionalMaxBodySize = 8 << 20
@@ -60,8 +73,11 @@ type queueSnapshot struct {
 
 // queueScan is one repository's fetched scan before it is cached. ScanStart is
 // recorded at the beginning of the fetch, never around a cache read.
+// ScannedRuns records every run whose jobs the normal filtered scan probed, so
+// the later fallback never spends a duplicate jobs request on the same run.
 type queueScan struct {
 	ScanStart          time.Time                `json:"scan_start,omitempty"`
+	ScannedRuns        map[int64]bool           `json:"scanned_runs,omitempty"`
 	Jobs               []Job                    `json:"jobs"`
 	NonQueuedJobsByRun map[int64]map[int64]bool `json:"non_queued_jobs_by_run,omitempty"`
 }
@@ -225,8 +241,161 @@ func (h *hostCache) sharedQueue(ctx context.Context, key string, fetch func() (q
 	return scan, nil
 }
 
+// fallbackRun is one bounded discovery candidate from the unfiltered recent
+// runs page. It carries no job authority; jobs are observed and revalidated
+// separately.
+type fallbackRun struct {
+	ID           int64     `json:"id"`
+	Status       string    `json:"status"`
+	RunStartedAt time.Time `json:"run_started_at,omitempty"`
+}
+
+type fallbackRunSnapshot struct {
+	FetchedAt time.Time     `json:"fetched_at"`
+	Failed    bool          `json:"failed,omitempty"`
+	Runs      []fallbackRun `json:"runs,omitempty"`
+}
+
+type fallbackJobsSnapshot struct {
+	FetchedAt time.Time `json:"fetched_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Runs      []int64   `json:"runs"`
+	queueScan
+}
+
+// sharedFallbackRuns caches only the bounded candidate run IDs from one
+// unfiltered page. The independent discovery cooldown is not touched by
+// registration token invalidation. A failed fetch stores a body-free failure
+// marker so later polls fail closed without reissuing the request.
+func (h *hostCache) sharedFallbackRuns(ctx context.Context, key string, fetch func() ([]fallbackRun, error)) (fallbackRunSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return fallbackRunSnapshot{}, err
+	}
+	dir, err := h.subdir("fallback-runs")
+	if err != nil {
+		runs, fetchErr := fetch()
+		return fallbackRunSnapshot{FetchedAt: h.now(), Runs: runs}, fetchErr
+	}
+	unlock, err := lockFile(ctx, filepath.Join(dir, key+".lock"))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fallbackRunSnapshot{}, ctxErr
+		}
+		runs, fetchErr := fetch()
+		return fallbackRunSnapshot{FetchedAt: h.now(), Runs: runs}, fetchErr
+	}
+	defer unlock()
+
+	path := filepath.Join(dir, key+".json")
+	if data, err := os.ReadFile(path); err == nil {
+		var snap fallbackRunSnapshot
+		if json.Unmarshal(data, &snap) == nil {
+			age := h.now().Sub(snap.FetchedAt)
+			if age >= 0 && age < queueFallbackDiscoveryTTL {
+				if snap.Failed {
+					return snap, errFallbackDiscovery
+				}
+				return snap, nil
+			}
+		}
+	}
+
+	runs, fetchErr := fetch()
+	now := h.now()
+	snap := fallbackRunSnapshot{FetchedAt: now, Runs: runs}
+	if fetchErr != nil {
+		if ctx.Err() == nil {
+			snap.Failed = true
+			snap.Runs = nil
+			if data, err := json.Marshal(snap); err == nil {
+				_ = writeFileAtomic(dir, key+".json", data)
+			}
+		}
+		return snap, fetchErr
+	}
+	if data, err := json.Marshal(snap); err == nil {
+		_ = writeFileAtomic(dir, key+".json", data)
+	}
+	return snap, nil
+}
+
+// sharedFallbackJobs caches job observations for one candidate run set and
+// backs off errors per repository, so candidate churn cannot force a retry.
+// Callers still filter jobs against newer normal scans and revalidate before
+// registration.
+func (h *hostCache) sharedFallbackJobs(ctx context.Context, key string, runs []int64, fetch func() (queueScan, error)) (queueScan, error) {
+	if err := ctx.Err(); err != nil {
+		return queueScan{}, err
+	}
+	dir, err := h.subdir("fallback-jobs")
+	if err != nil {
+		return fetch()
+	}
+	unlock, err := lockFile(ctx, filepath.Join(dir, key+".lock"))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return queueScan{}, ctxErr
+		}
+		return fetch()
+	}
+	defer unlock()
+
+	now := h.now()
+	// Keep the body-free failure marker off the path registration unlinks.
+	failureName := key + ".failure"
+	if data, err := os.ReadFile(filepath.Join(dir, failureName)); err == nil {
+		var failedAt time.Time
+		if json.Unmarshal(data, &failedAt) == nil {
+			if age := now.Sub(failedAt); age >= 0 && age < queueFallbackIdleTTL {
+				return queueScan{}, errFallbackJobs
+			}
+		}
+	}
+	path := filepath.Join(dir, key+".json")
+	if data, err := os.ReadFile(path); err == nil {
+		var snap fallbackJobsSnapshot
+		if json.Unmarshal(data, &snap) == nil && slices.Equal(snap.Runs, runs) {
+			age := now.Sub(snap.FetchedAt)
+			if age >= 0 && now.Before(snap.ExpiresAt) {
+				return snap.queueScan, nil
+			}
+		}
+	}
+
+	scan, fetchErr := fetch()
+	now = h.now()
+	if fetchErr != nil {
+		if ctx.Err() == nil {
+			if data, err := now.MarshalJSON(); err == nil {
+				_ = writeFileAtomic(dir, failureName, data)
+			}
+		}
+		return queueScan{}, fetchErr
+	}
+	ttl := queueFallbackFoundTTL
+	if len(scan.Jobs) == 0 {
+		ttl = queueFallbackIdleTTL
+	}
+	snap := fallbackJobsSnapshot{FetchedAt: now, ExpiresAt: now.Add(ttl), Runs: runs, queueScan: scan}
+	if data, err := json.Marshal(snap); err == nil {
+		_ = writeFileAtomic(dir, key+".json", data)
+	}
+	return scan, nil
+}
+
 func (h *hostCache) invalidateQueue(key string) {
 	dir, err := h.subdir("queue")
+	if err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, key+".json"))
+}
+
+// invalidateFallbackJobs drops one successful fallback job observation without
+// touching the independent discovery cooldown or any normal queue snapshot.
+// A body-free failure marker keeps its retry cooldown even across registration.
+func (h *hostCache) invalidateFallbackJobs(key string) {
+	dir, err := h.subdir("fallback-jobs")
 	if err != nil {
 		return
 	}
