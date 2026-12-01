@@ -36,14 +36,15 @@ type Supervisor struct {
 
 	// Now and Sleep are injectable for deterministic tests. A nil Now uses
 	// time.Now; a nil Sleep uses a context-aware timer.
-	Now             func() time.Time
-	Sleep           func(context.Context, time.Duration) error
-	TryLock         func() (unlock func() error, acquired bool, err error)
-	Jitter          func(time.Duration) time.Duration
-	Stderr          io.Writer // nil uses os.Stderr for journal-visible diagnostics
-	skippedJobs     map[int64]time.Time
-	delayedJobs     map[int64]time.Time
-	admissionPolicy state.AdmissionPolicy
+	Now              func() time.Time
+	Sleep            func(context.Context, time.Duration) error
+	TryLock          func() (unlock func() error, acquired bool, err error)
+	Jitter           func(time.Duration) time.Duration
+	Stderr           io.Writer // nil uses os.Stderr for journal-visible diagnostics
+	skippedJobs      map[int64]time.Time
+	delayedJobs      map[int64]time.Time
+	fallbackLoggedAt time.Time
+	admissionPolicy  state.AdmissionPolicy
 	// restartCount counts actual RunDetached attempts in this process, not polls
 	// or completed jobs. Adoption and draining never change it.
 	restartCount int
@@ -212,6 +213,9 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 		s.delayedJobs = nil
 		return result, err
 	}
+	if found := queueFallbackFound(scanEvidence); found > 0 {
+		s.noteQueueFallback(found)
+	}
 	for id, until := range s.skippedJobs {
 		if !s.now().Before(until) {
 			delete(s.skippedJobs, id)
@@ -308,6 +312,29 @@ func (s *Supervisor) runCycle(ctx context.Context, p config.Profile, settings lo
 			// this round; a surplus idle runner would only duplicate that work.
 			result.state = state.LoopWaitingHost
 			return result, nil
+		}
+	}
+	// A fallback observation can be briefly cached while still queued. Recheck
+	// its run's jobs immediately before registering so an assigned, completed,
+	// or relabelled job can never be launched from stale discovery evidence.
+	if selected.DiscoveredByFallback {
+		revalidateCtx, cancelRevalidate := context.WithTimeout(ctx, waitSubcallTimeout)
+		stillEligible, checkErr := s.GitHub.QueuedJobStillEligible(revalidateCtx, selected, p.Runner.Labels)
+		cancelRevalidate()
+		if checkErr != nil {
+			return result, checkErr
+		}
+		if !stillEligible {
+			result.state = state.LoopWaitingHost
+			return result, nil
+		}
+		// The revalidation GET can outlast the previously checked admission.
+		if err := s.sessionDeadlineAdmission(p); err != nil {
+			return result, err
+		}
+		if next, checkErr := s.recheckAdmission(p, policy); checkErr != nil || next != "" {
+			result.state = next
+			return result, checkErr
 		}
 	}
 	runLabel := selected.RunLabel()
@@ -886,6 +913,9 @@ const (
 	waitStopBudget       = 60 * time.Second
 	waitSubcallTimeout   = 10 * time.Second
 	waitFinishLogTimeout = 30 * time.Second
+	// queueFallbackNoteInterval rate-limits the runs-list discrepancy
+	// diagnostic while leaving every normal idle poll silent.
+	queueFallbackNoteInterval = 10 * time.Minute
 )
 
 // waitResult describes how a container left the host-wide slot. Only an
@@ -1005,6 +1035,33 @@ func (s *Supervisor) diagnostic(c dockerpkg.ContainerInfo, reason string) {
 		w = os.Stderr
 	}
 	_, _ = fmt.Fprintf(w, "container=%q runner=%q: %s\n", c.Name, c.RunnerName, reason)
+}
+
+// queueFallbackFound sums the eligible jobs that only the unfiltered fallback
+// could see. A zero result is an ordinary idle poll and must never be logged as
+// an anomaly.
+func queueFallbackFound(evidence []gh.RepoScanEvidence) int {
+	found := 0
+	for _, ev := range evidence {
+		found += ev.FallbackFound
+	}
+	return found
+}
+
+// noteQueueFallback emits a safe, count-only discrepancy diagnostic at most
+// once per interval, so a persistent GitHub runs-list gap is visible without
+// flooding the journal or turning ordinary idleness into noise.
+func (s *Supervisor) noteQueueFallback(found int) {
+	now := s.now()
+	if !s.fallbackLoggedAt.IsZero() && now.Sub(s.fallbackLoggedAt) < queueFallbackNoteInterval {
+		return
+	}
+	s.fallbackLoggedAt = now
+	w := s.Stderr
+	if w == nil {
+		w = os.Stderr
+	}
+	_, _ = fmt.Fprintf(w, "queue fallback: %d eligible job(s) found only in unfiltered recent runs\n", found)
 }
 
 // noteWaitIssue emits a safe, body-free reason and merges it into the current

@@ -405,6 +405,236 @@ func TestCycleSameRunJobsGetSeparateClaimsAndRunners(t *testing.T) {
 	}
 }
 
+// TestQueueFallbackNoteIsRateLimitedAndSilentWithoutFindings keeps the
+// discrepancy diagnostic useful without turning every idle poll into noise.
+func TestQueueFallbackNoteIsRateLimitedAndSilentWithoutFindings(t *testing.T) {
+	now := time.Date(2026, 11, 30, 14, 0, 0, 0, time.UTC)
+	var stderr strings.Builder
+	s := Supervisor{Now: func() time.Time { return now }, Stderr: &stderr}
+	if got := queueFallbackFound([]gh.RepoScanEvidence{{FallbackFound: 0}, {}}); got != 0 {
+		t.Fatalf("idle evidence found=%d", got)
+	}
+	s.noteQueueFallback(2)
+	s.noteQueueFallback(3)
+	if strings.Count(stderr.String(), "queue fallback") != 1 {
+		t.Fatalf("diagnostic not rate limited: %q", stderr.String())
+	}
+	now = now.Add(queueFallbackNoteInterval)
+	s.noteQueueFallback(4)
+	if strings.Count(stderr.String(), "queue fallback") != 2 {
+		t.Fatalf("diagnostic never resumed: %q", stderr.String())
+	}
+}
+
+// TestCycleFallbackCandidateSurvivesCapacityLossAndRevalidates proves a
+// fallback candidate is not starved while a slot is unavailable and is still
+// rechecked immediately before registration when the cached observation aged.
+func TestCycleFallbackCandidateSurvivesCapacityLossAndRevalidates(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(map[bool]string{false: "still queued", true: "became assigned"}[stale], func(t *testing.T) {
+			var posts, launches, jobProbes atomic.Int32
+			var assigned atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/me/app/actions/runs":
+					if r.URL.Query().Get("status") == "" {
+						fmt.Fprint(w, `{"workflow_runs":[{"id":9,"status":"queued","created_at":"2026-10-07T00:00:00Z"}]}`)
+					} else {
+						fmt.Fprint(w, `{"workflow_runs":[]}`)
+					}
+				case "/repos/me/app/actions/runs/9/jobs":
+					jobProbes.Add(1)
+					if assigned.Load() {
+						fmt.Fprint(w, `{"jobs":[{"id":21,"status":"queued","labels":["linux","run-9"],"runner_id":7,"runner_name":"runner-7"}]}`)
+					} else {
+						fmt.Fprint(w, `{"jobs":[{"id":21,"status":"queued","labels":["linux","run-9"]}]}`)
+					}
+				case "/repos/me/app/actions/runners/registration-token":
+					posts.Add(1)
+					fmt.Fprint(w, `{"token":"fake-registration-token"}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			p := loopProfile(t)
+			settings, err := validateLoopProfile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := prSupervisor(t, srv, prClaimsDir(t), prDocker(&launches))
+			s.GitHub = s.GitHub.WithHostCache(t.TempDir())
+			lockFree := false
+			s.TryLock = func() (func() error, bool, error) {
+				if !lockFree {
+					return nil, false, nil
+				}
+				return func() error { return nil }, true, nil
+			}
+			var stderr strings.Builder
+			s.Stderr = &stderr
+
+			first, err := s.runCycle(context.Background(), p, settings)
+			if err != nil || first.state != state.LoopWaitingHost || launches.Load() != 0 || posts.Load() != 0 {
+				t.Fatalf("capacity-blocked cycle=%+v err=%v launches=%d posts=%d", first, err, launches.Load(), posts.Load())
+			}
+			if stale {
+				assigned.Store(true)
+			}
+			lockFree = true
+			second, err := s.runCycle(context.Background(), p, settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if jobProbes.Load() < 2 {
+				t.Fatalf("fallback candidate was not revalidated before registration: probes=%d", jobProbes.Load())
+			}
+			if stale {
+				if second.state != state.LoopWaitingHost || launches.Load() != 0 || posts.Load() != 0 {
+					t.Fatalf("stale fallback candidate launched: cycle=%+v launches=%d posts=%d", second, launches.Load(), posts.Load())
+				}
+				return
+			}
+			if second.state != state.LoopSleeping || launches.Load() != 1 || posts.Load() != 1 {
+				t.Fatalf("still-queued fallback candidate starved: cycle=%+v launches=%d posts=%d", second, launches.Load(), posts.Load())
+			}
+		})
+	}
+}
+
+func TestCycleFallbackRechecksAdmissionBeforeRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+		state   state.LoopStatus
+	}{
+		{name: "paused", state: state.LoopPaused},
+		{name: "deadline expired", wantErr: errSessionDeadline, state: state.LoopSleeping},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := loopProfile(t)
+			now := time.Date(2026, 10, 7, 0, 5, 0, 0, time.UTC)
+			if tc.wantErr != nil {
+				p.Loop.SessionDeadlineFile = deadlinePath(t)
+				writeSessionDeadline(t, p.Loop.SessionDeadlineFile, now.Add(3*time.Hour))
+			}
+			settings, err := validateLoopProfile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var posts, launches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/me/app/actions/runs":
+					if r.URL.Query().Get("status") == "" {
+						fmt.Fprint(w, `{"workflow_runs":[{"id":9,"status":"queued"}]}`)
+					} else {
+						fmt.Fprint(w, `{"workflow_runs":[]}`)
+					}
+				case "/repos/me/app/actions/runs/9/jobs":
+					fmt.Fprint(w, `{"jobs":[{"id":21,"status":"queued","labels":["linux","run-9"]}]}`)
+				case "/repos/me/app/actions/runners/registration-token":
+					posts.Add(1)
+					fmt.Fprint(w, `{"token":"fake-registration-token"}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			s := prSupervisor(t, srv, prClaimsDir(t), prDocker(&launches))
+			s.Now = func() time.Time { return now }
+			var probes int
+			s.GitHub = gh.NewClient(srv.URL, "TEST_CYCLE_TOKEN", "", nil, loopHTTPFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := srv.Client().Do(r)
+				if r.URL.Path == "/repos/me/app/actions/runs/9/jobs" {
+					probes++
+					if probes == 2 { // change policy while the revalidation GET is in flight
+						if tc.wantErr != nil {
+							writeSessionDeadline(t, p.Loop.SessionDeadlineFile, now.Add(-time.Minute))
+						} else if err := state.SaveAdmissionPolicy(p.Loop.StateFile, state.AdmissionPolicy{Mode: state.AdmissionPaused, DelaySeconds: 60}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return resp, err
+			}))
+
+			got, err := s.runCycle(context.Background(), p, settings)
+			if !errors.Is(err, tc.wantErr) || got.state != tc.state || probes != 2 || posts.Load() != 0 || launches.Load() != 0 {
+				t.Fatalf("state=%s err=%v job probes=%d token posts=%d launches=%d", got.state, err, probes, posts.Load(), launches.Load())
+			}
+		})
+	}
+}
+
+// TestCycleFallbackCandidateUsesNormalSafeguards verifies the unfiltered
+// fallback path feeds the same launch pipeline: an eligible candidate is
+// launched, while a live claim still blocks it without registering a runner.
+func TestCycleFallbackCandidateUsesNormalSafeguards(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no claim", true: "live claim"}[claimed], func(t *testing.T) {
+			var posts, launches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/me/app/actions/runs":
+					if r.URL.Query().Get("status") == "" {
+						fmt.Fprint(w, `{"workflow_runs":[{"id":9,"status":"queued","created_at":"2026-10-07T00:00:00Z"}]}`)
+					} else {
+						fmt.Fprint(w, `{"workflow_runs":[]}`)
+					}
+				case "/repos/me/app/actions/runs/9/jobs":
+					fmt.Fprint(w, `{"jobs":[{"id":21,"status":"queued","labels":["linux","run-9"]}]}`)
+				case "/repos/me/app/actions/runners/registration-token":
+					posts.Add(1)
+					fmt.Fprint(w, `{"token":"fake-registration-token"}`)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			p := loopProfile(t)
+			settings, err := validateLoopProfile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := prClaimsDir(t)
+			now := time.Date(2026, 10, 7, 0, 5, 0, 0, time.UTC)
+			if claimed {
+				writeClaim(t, claims, 21, 9, "gha-p-holder", "me/app", now.Add(runClaimTTL))
+			}
+			s := prSupervisor(t, srv, claims, prDocker(&launches))
+			s.Now = func() time.Time { return now }
+			var stderr strings.Builder
+			s.Stderr = &stderr
+			got, err := s.runCycle(context.Background(), p, settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claimed {
+				if got.state != state.LoopWaitingHost || launches.Load() != 0 || posts.Load() != 0 {
+					t.Fatalf("cycle=%+v launches=%d posts=%d, want claim to block", got, launches.Load(), posts.Load())
+				}
+				if _, ok := claimFiles(t, claims)["21"]; !ok {
+					t.Fatal("fallback candidate removed the live claim")
+				}
+				if !strings.Contains(stderr.String(), "queue fallback: 1 eligible job(s)") {
+					t.Fatalf("missing fallback discrepancy diagnostic: %q", stderr.String())
+				}
+				return
+			}
+			if got.state != state.LoopSleeping || launches.Load() != 1 || posts.Load() != 1 {
+				t.Fatalf("cycle=%+v launches=%d posts=%d", got, launches.Load(), posts.Load())
+			}
+			if !strings.Contains(stderr.String(), "queue fallback: 1 eligible job(s)") {
+				t.Fatalf("missing fallback discrepancy diagnostic: %q", stderr.String())
+			}
+		})
+	}
+}
+
 func TestCycleAllCandidatesClaimedDoesNotLaunch(t *testing.T) {
 	var posts, deletes, runs atomic.Int32
 	srv := priorityServer(t, []prJob{
